@@ -13,15 +13,23 @@ const BASE_URL = process.env.BASE_URL;
 const CLIENT_ID = process.env.DERIV_CLIENT_ID;
 const REDIRECT_URI = BASE_URL ? `${BASE_URL}/auth/callback` : null;
 
-if (!BASE_URL || !CLIENT_ID || !process.env.SESSION_SECRET) {
-  console.warn("Set BASE_URL, DERIV_CLIENT_ID and SESSION_SECRET in .env before OAuth can work.");
+const SESSION_SECRET = process.env.SESSION_SECRET;
+
+if (!BASE_URL || !CLIENT_ID) {
+  console.warn("OAuth is not fully configured: set BASE_URL and DERIV_CLIENT_ID.");
+}
+if (process.env.NODE_ENV === "production" && (!SESSION_SECRET || SESSION_SECRET.length < 32)) {
+  throw new Error("Refusing to start: production requires SESSION_SECRET with at least 32 characters.");
+}
+if (!SESSION_SECRET) {
+  throw new Error("SESSION_SECRET is required. Set a long random secret before starting the service.");
 }
 
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json());
 app.use(session({
   name: "deriv_hybrid.sid",
-  secret: process.env.SESSION_SECRET,
+  secret: SESSION_SECRET,
   resave: false,
   saveUninitialized: false,
   cookie: { httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production", maxAge: 8 * 60 * 60 * 1000 }
