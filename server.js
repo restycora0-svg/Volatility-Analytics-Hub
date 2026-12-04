@@ -477,9 +477,9 @@ app.post("/api/gateway/auto",requireAuth,async(req,res)=>{
   const accountId=String(req.body?.accountId||"");
   const enabled=req.body?.enabled===true;
   if(!gateway?.connected||!gateway.reconciled||gateway.accountId!==accountId) return res.status(409).json({error:"Reconciled server gateway is required."});
-  if(enabled && gateway.accountType!=="demo") return res.status(423).json({error:"Only demo auto-execution is enabled during validation."});
-  gateway.autoEnabled=enabled;
-  res.json({enabled});
+  if(enabled) return res.status(423).json({error:"Automatic orders are locked while the newly learned research configurations are being validated. Research results do not yet control the live execution gateway."});
+  gateway.autoEnabled=false;
+  res.json({enabled:false,locked:true});
 });
 app.post("/api/gateway/execute",requireAuth,async(req,res)=>{
   if(!pool) return res.status(503).json({error:"Persistent database unavailable."});
