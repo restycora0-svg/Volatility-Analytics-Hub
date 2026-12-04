@@ -6,6 +6,8 @@ import dotenv from "dotenv";
 
 dotenv.config();
 const app = express();
+// Render terminates HTTPS at its proxy; trust the proxy so secure session cookies work.
+app.set("trust proxy", 1);
 const PORT = Number(process.env.PORT || 3000);
 const BASE_URL = process.env.BASE_URL;
 const CLIENT_ID = process.env.DERIV_CLIENT_ID;
