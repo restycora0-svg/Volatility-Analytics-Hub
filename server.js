@@ -215,7 +215,7 @@ app.get("/api/risk/:accountId", requireAuth, async (req, res) => {
       [req.sessionID, accountId, utcDate()]
     );
     const row = q.rows[0] || {realized_pnl:0,trade_count:0,open_count:0};
-    const cfg=await pool.query("SELECT fixed_stake,max_open_trades,real_money_enabled FROM execution_settings WHERE session_id=$1 AND account_id=$2",[req.sessionID,accountId]); const setting=cfg.rows[0]||{fixed_stake:1,max_open_trades:1,real_money_enabled:false}; res.json({date:utcDate(),realizedPnl:Number(row.realized_pnl),tradeCount:Number(row.trade_count),openCount:Number(row.open_count),fixedStake:Number(setting.fixed_stake),maxStake:10,dailyLossLimit:10,maxTradesPerDay:20,maxOpenTrades:Number(setting.max_open_trades),realMoneyEnabled:Boolean(setting.real_money_enabled)});
+    const cfg=await pool.query("SELECT fixed_stake,max_open_trades,real_money_enabled,daily_loss_limit,max_trades_per_period,trade_period_minutes FROM execution_settings WHERE session_id=$1 AND account_id=$2",[req.sessionID,accountId]); const setting=cfg.rows[0]||{fixed_stake:1,max_open_trades:1,real_money_enabled:false,daily_loss_limit:10,max_trades_per_period:20,trade_period_minutes:1440}; const period=await pool.query("SELECT COUNT(*)::int AS n FROM risk_reservations WHERE session_id=$1 AND account_id=$2 AND created_at>=NOW()-($3::text||' minutes')::interval AND status<>'released'",[req.sessionID,accountId,Number(setting.trade_period_minutes)]); res.json({date:utcDate(),realizedPnl:Number(row.realized_pnl),tradeCount:Number(row.trade_count),openCount:Number(row.open_count),fixedStake:Number(setting.fixed_stake),maxStake:10,dailyLossLimit:Number(setting.daily_loss_limit),maxTradesPerPeriod:Number(setting.max_trades_per_period),tradePeriodMinutes:Number(setting.trade_period_minutes),periodTradeCount:Number(period.rows[0]?.n||0),maxOpenTrades:Number(setting.max_open_trades),realMoneyEnabled:Boolean(setting.real_money_enabled)});
   } catch {
     res.status(500).json({error:"Could not load persistent risk state."});
   }
@@ -240,8 +240,8 @@ app.post("/api/risk/reserve", requireAuth, async (req, res) => {
   try {
     await client.query("BEGIN");
     const date=utcDate();
-    const cfg=await client.query("SELECT fixed_stake,max_open_trades,real_money_enabled FROM execution_settings WHERE session_id=$1 AND account_id=$2 FOR UPDATE",[req.sessionID,accountId]);
-    const setting=cfg.rows[0]||{fixed_stake:1,max_open_trades:1,real_money_enabled:false};
+    const cfg=await client.query("SELECT fixed_stake,max_open_trades,real_money_enabled,daily_loss_limit,max_trades_per_period,trade_period_minutes FROM execution_settings WHERE session_id=$1 AND account_id=$2 FOR UPDATE",[req.sessionID,accountId]);
+    const setting=cfg.rows[0]||{fixed_stake:1,max_open_trades:1,real_money_enabled:false,daily_loss_limit:10,max_trades_per_period:20,trade_period_minutes:1440};
     if (Math.abs(stake-Number(setting.fixed_stake))>0.000001) throw new Error("Trade blocked: stake differs from your saved fixed stake.");
     if (req.body?.accountType==="real") throw new Error("Real-money orders are locked until server-side execution gateway and recovery tests are complete.");
     await client.query(
@@ -253,8 +253,9 @@ app.post("/api/risk/reserve", requireAuth, async (req, res) => {
       [req.sessionID,accountId,date]
     );
     const r=q.rows[0];
-    if (Number(r.realized_pnl)<=-10) throw new Error("Daily loss limit reached. New trades are blocked.");
-    if (Number(r.trade_count)>=20) throw new Error("Daily trade limit reached. New trades are blocked.");
+    if (Number(r.realized_pnl)<=-Number(setting.daily_loss_limit)) throw new Error("Configured daily loss limit reached. New trades are blocked.");
+    const periodCount=await client.query("SELECT COUNT(*)::int AS n FROM risk_reservations WHERE session_id=$1 AND account_id=$2 AND created_at>=NOW()-($3::text||' minutes')::interval AND status<>'released'",[req.sessionID,accountId,Number(setting.trade_period_minutes)]);
+    if (Number(periodCount.rows[0]?.n||0)>=Number(setting.max_trades_per_period)) throw new Error("Configured maximum trades per period reached. New trades are blocked.");
     if (Number(r.open_count)>=Number(setting.max_open_trades)) throw new Error("Maximum simultaneous trades reached. Wait for a contract to settle.");
     const id=crypto.randomUUID();
     await client.query(
@@ -494,14 +495,15 @@ app.post("/api/gateway/execute",requireAuth,async(req,res)=>{
   try{
     await client.query("BEGIN");
     await client.query("INSERT INTO risk_daily(session_id,account_id,trade_date) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",[req.sessionID,gateway.accountId,utcDate()]);
-    const cfg=await client.query("SELECT fixed_stake,max_open_trades FROM execution_settings WHERE session_id=$1 AND account_id=$2 FOR UPDATE",[req.sessionID,gateway.accountId]);
-    const setting=cfg.rows[0]||{fixed_stake:1,max_open_trades:1};
+    const cfg=await client.query("SELECT fixed_stake,max_open_trades,daily_loss_limit,max_trades_per_period,trade_period_minutes FROM execution_settings WHERE session_id=$1 AND account_id=$2 FOR UPDATE",[req.sessionID,gateway.accountId]);
+    const setting=cfg.rows[0]||{fixed_stake:1,max_open_trades:1,daily_loss_limit:10,max_trades_per_period:20,trade_period_minutes:1440};
     if(!gateway.autoEnabled) throw new Error("Server auto-execution is OFF. Enable it from the execution console first.");
     const stake=Number(setting.fixed_stake);
     const daily=await client.query("SELECT realized_pnl,trade_count,open_count FROM risk_daily WHERE session_id=$1 AND account_id=$2 AND trade_date=$3 FOR UPDATE",[req.sessionID,gateway.accountId,utcDate()]);
     const d=daily.rows[0];
-    if(Number(d.realized_pnl)<=-10) throw new Error("Daily loss limit reached.");
-    if(Number(d.trade_count)>=20) throw new Error("Daily trade limit reached.");
+    if(Number(d.realized_pnl)<=-Number(setting.daily_loss_limit)) throw new Error("Configured daily loss limit reached.");
+    const periodCount=await client.query("SELECT COUNT(*)::int AS n FROM risk_reservations WHERE session_id=$1 AND account_id=$2 AND created_at>=NOW()-($3::text||' minutes')::interval AND status<>'released'",[req.sessionID,gateway.accountId,Number(setting.trade_period_minutes)]);
+    if(Number(periodCount.rows[0]?.n||0)>=Number(setting.max_trades_per_period)) throw new Error("Configured maximum trades per period reached.");
     if(Number(d.open_count)>=Number(setting.max_open_trades)) throw new Error("Maximum simultaneous trades reached.");
     const existing=await client.query("SELECT id,contract_id,status FROM risk_reservations WHERE session_id=$1 AND client_order_id=$2",[req.sessionID,clientOrderId]);
     if(existing.rowCount) throw new Error("Duplicate order request blocked.");
