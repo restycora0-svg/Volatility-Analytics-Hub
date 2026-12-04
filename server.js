@@ -156,9 +156,15 @@ async function ensureRiskSchema() {
       fixed_stake NUMERIC(18,8) NOT NULL DEFAULT 1,
       max_open_trades INTEGER NOT NULL DEFAULT 1 CHECK (max_open_trades BETWEEN 1 AND 5),
       real_money_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+      daily_loss_limit NUMERIC(18,8) NOT NULL DEFAULT 10 CHECK (daily_loss_limit BETWEEN 0.5 AND 1000),
+      max_trades_per_period INTEGER NOT NULL DEFAULT 20 CHECK (max_trades_per_period BETWEEN 1 AND 100),
+      trade_period_minutes INTEGER NOT NULL DEFAULT 1440 CHECK (trade_period_minutes BETWEEN 15 AND 1440),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       PRIMARY KEY (session_id, account_id)
     );
+    ALTER TABLE execution_settings ADD COLUMN IF NOT EXISTS daily_loss_limit NUMERIC(18,8) NOT NULL DEFAULT 10;
+    ALTER TABLE execution_settings ADD COLUMN IF NOT EXISTS max_trades_per_period INTEGER NOT NULL DEFAULT 20;
+    ALTER TABLE execution_settings ADD COLUMN IF NOT EXISTS trade_period_minutes INTEGER NOT NULL DEFAULT 1440;
   `);
 }
 const utcDate = () => new Date().toISOString().slice(0,10);
