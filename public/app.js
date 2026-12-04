@@ -64,18 +64,17 @@ $("runBacktest").onclick=async()=>{const button=$("runBacktest");if(state.backte
 function patternFeatures(p,i){
  const avg=(from,to)=>{let z=0;for(let j=from;j<to;j++)z+=Math.abs(p[j]-p[j-1]);return z/Math.max(1,to-from);};
  const m3=p[i]-p[i-3],m10=p[i]-p[i-10],base=avg(i-20,i)||Number.EPSILON;
- const momentum=m3>base*0.8&&m10>base*1.5?"UP":m3< -base*0.8&&m10< -base*1.5?"DOWN":"MIX";
  const shortVol=avg(i-5,i),longVol=avg(i-20,i),ratio=longVol?shortVol/longVol:1;
  const volatility=ratio>1.4?"HIGH":ratio<0.7?"LOW":"NORMAL";
  let up=0,down=0;for(let j=i-20;j<i;j++){if(p[j]>p[j-1])up++;else if(p[j]<p[j-1])down++;}
  const flow=up-down>3?"BUY":down-up>3?"SELL":"BALANCED";
  const w=p.slice(i-20,i),lo=Math.min(...w),hi=Math.max(...w),pos=hi===lo?0.5:(p[i]-lo)/(hi-lo);
- const location=pos<0.3?"LOW":pos>0.7?"HIGH":"MID";
+ const location=pos<0.3||pos>0.7?"EDGE":"MID";
  let path=0;for(let j=i-10;j<i;j++)path+=Math.abs(p[j]-p[j-1]);
  const efficiency=path?Math.abs(m10)/path:0;
- const trend=efficiency>0.55?(m10>0?"UP":"DOWN"):"RANGE";
- const reversal=(m3*m10<0&&Math.abs(m3)>base*0.8)?"REVERSAL":"CONTINUATION";
- return [momentum,volatility,flow,location,trend,reversal].join("|");
+ const trendMomentum=efficiency>0.55?(m10>0?"TREND_UP":"TREND_DOWN"):(m10>0?"DRIFT_UP":m10<0?"DRIFT_DOWN":"RANGE");
+ const reversal=m3*m10<0&&Math.abs(m3)>base*0.8?"REVERSAL":"CONTINUATION";
+ return [trendMomentum,volatility,flow,location,reversal].join("|");
 }
 function wilsonLower(w,n){
  if(!n)return 0;const z=1.96,p=w/n,d=1+z*z/n;
@@ -111,7 +110,7 @@ async function runTickReplayForDuration(duration,entryDelay,signalValidity,featu
   const learned=new Map();
   for(const [key,g] of groups){
    const direction=g.CALL>=g.PUT?"CALL":"PUT",wins=g[direction],rate=wins/g.total,lower=wilsonLower(wins,g.total);
-   if(g.total>=25&&rate>=0.55&&lower>0.40)learned.set(key,{key,direction,train:g.total,trainWins:wins,trainRate:rate,trainLower:lower});
+   if(g.total>=15&&rate>=0.55&&lower>0.40)learned.set(key,{key,direction,train:g.total,trainWins:wins,trainRate:rate,trainLower:lower});
   }
   return learned;
  };
