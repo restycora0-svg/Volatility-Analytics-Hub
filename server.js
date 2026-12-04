@@ -56,7 +56,8 @@ app.get("/api/config", (_req, res) => res.json({
   configured: Boolean(BASE_URL && CLIENT_ID),
   redirectUri: REDIRECT_URI,
   persistentSessions: Boolean(pool),
-  realTradingEnabled: Boolean(pool)
+  realTradingEnabled: false,
+  realExecutionGatewayReady: false
 }));
 
 app.get("/auth/login", (req, res) => {
