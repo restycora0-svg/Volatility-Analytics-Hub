@@ -102,15 +102,22 @@ async function runTickReplayForDuration(duration,entryDelay,signalValidity,featu
  const boundaries=[0.40,0.55,0.70,0.85,1.00].map(x=>Math.floor(ticks.length*x));
  const folds=[],patternTotals=new Map(),discoveryTotals=new Map(),allTrades=[],skip={weakPattern:0,expired:0,confirmationFailed:0,noMatchedQuote:0,negativeExpectedValue:0,overlap:0};
  const learn=training=>{
-  const groups=new Map();
-  for(const o of training){
-   if(!groups.has(o.key))groups.set(o.key,{CALL:0,PUT:0,total:0});
-   const g=groups.get(o.key);g[o.actualDirection]++;g.total++;
-  }
-  const learned=new Map();
-  for(const [key,g] of groups){
-   const direction=g.CALL>=g.PUT?"CALL":"PUT",wins=g[direction],rate=wins/g.total,lower=wilsonLower(wins,g.total);
-   if(g.total>=15&&rate>=0.55&&lower>0.40)learned.set(key,{key,direction,train:g.total,trainWins:wins,trainRate:rate,trainLower:lower});
+  // Keep the non-overlapping training sample, but back off to broader feature
+  // groups when a five-feature signature is too sparse to estimate reliably.
+  const levels=[5,4,3,2,1],minimums={5:15,4:20,3:30,2:40,1:60},learned=[];
+  for(const count of levels){
+   const groups=new Map();
+   for(const o of training){
+    const key=o.key.split("|").slice(0,count).join("|");
+    if(!groups.has(key))groups.set(key,{CALL:0,PUT:0,total:0});
+    const g=groups.get(key);g[o.actualDirection]++;g.total++;
+   }
+   const models=new Map();
+   for(const [key,g] of groups){
+    const direction=g.CALL>=g.PUT?"CALL":"PUT",wins=g[direction],rate=wins/g.total,lower=wilsonLower(wins,g.total);
+    if(g.total>=minimums[count]&&rate>=0.55&&lower>0.40)models.set(key,{key,direction,train:g.total,trainWins:wins,trainRate:rate,trainLower:lower,featureLevel:count});
+   }
+   learned.push({count,models});
   }
   return learned;
  };
@@ -122,10 +129,15 @@ async function runTickReplayForDuration(duration,entryDelay,signalValidity,featu
   const learned=learn(training),foldTrades=[],foldSkip={weak:0,expired:0,confirmation:0,noQuote:0,negativeEV:0,overlap:0};
   let lastTradeIndex=-Infinity;
   for(const o of testing){
-   const model=learned.get(o.key);
+   let model=null;
+   for(const level of learned){
+    const key=o.key.split("|").slice(0,level.count).join("|");
+    const candidate=level.models.get(key);
+    if(candidate){model=candidate;break;}
+   }
    if(!model){skip.weakPattern++;foldSkip.weak++;continue;}
-   const discoveryId=o.key+"|"+model.direction;
-   if(!discoveryTotals.has(discoveryId))discoveryTotals.set(discoveryId,{key:o.key,direction:model.direction,folds:new Set(),trades:0,wins:0});
+   const discoveryId=model.key+"|"+model.direction;
+   if(!discoveryTotals.has(discoveryId))discoveryTotals.set(discoveryId,{key:model.key,direction:model.direction,featureLevel:model.featureLevel,folds:new Set(),trades:0,wins:0});
    const discovered=discoveryTotals.get(discoveryId);discovered.folds.add(fold+1);discovered.trades++;if(o.actualDirection===model.direction)discovered.wins++;
    if(entryDelay>signalValidity){skip.expired++;foldSkip.expired++;continue;}
    const entryIndex=o.entryIndex,confirmMove=prices[entryIndex]-prices[o.signalIndex];
@@ -141,9 +153,9 @@ async function runTickReplayForDuration(duration,entryDelay,signalValidity,featu
    lastTradeIndex=entryIndex;
    const won=o.actualDirection===model.direction;
    const pnl=won?Number(quote.payout)-Number(quote.stake):-Number(quote.stake);
-   const trade={key:o.key,direction:model.direction,won,signalIndex:o.signalIndex,index:entryIndex,time:o.time,entry:prices[entryIndex],expiry:prices[entryIndex+duration],fold:fold+1,entryDelay,signalValidity,duration,trainObservations:model.train,trainWins:model.trainWins,trainRate:model.trainRate,trainWilsonLower:model.trainLower,expectedValue,conservativeEV,quoteStake:Number(quote.stake),quotePayout:Number(quote.payout),quoteEpoch:Number(quote.epoch),quoteTimeGap:quote.timeGap,pnl};
+   const trade={key:model.key,featureLevel:model.featureLevel,direction:model.direction,won,signalIndex:o.signalIndex,index:entryIndex,time:o.time,entry:prices[entryIndex],expiry:prices[entryIndex+duration],fold:fold+1,entryDelay,signalValidity,duration,trainObservations:model.train,trainWins:model.trainWins,trainRate:model.trainRate,trainWilsonLower:model.trainLower,expectedValue,conservativeEV,quoteStake:Number(quote.stake),quotePayout:Number(quote.payout),quoteEpoch:Number(quote.epoch),quoteTimeGap:quote.timeGap,pnl};
    foldTrades.push(trade);allTrades.push(trade);
-   const patternId=o.key+"|"+model.direction;
+   const patternId=model.key+"|"+model.direction;
    if(!patternTotals.has(patternId))patternTotals.set(patternId,{key:o.key,direction:model.direction,folds:new Set(),trades:0,wins:0,net:0,calibrated:0,conservativePositive:0});
    const total=patternTotals.get(patternId);total.folds.add(fold+1);total.trades++;if(won)total.wins++;total.net+=pnl;total.calibrated++;if(conservativeEV>0)total.conservativePositive++;
   }
