@@ -173,9 +173,9 @@ app.get("/api/execution-settings/:accountId", requireAuth, async (req,res) => {
   if (!pool) return res.status(503).json({error:"Persistent settings database is unavailable."});
   try {
     const accountId=String(req.params.accountId);
-    const q=await pool.query("SELECT fixed_stake,max_open_trades,real_money_enabled FROM execution_settings WHERE session_id=$1 AND account_id=$2",[req.sessionID,accountId]);
-    const r=q.rows[0]||{fixed_stake:1,max_open_trades:1,real_money_enabled:false};
-    res.json({fixedStake:Number(r.fixed_stake),maxOpenTrades:Number(r.max_open_trades),realMoneyEnabled:Boolean(r.real_money_enabled)});
+    const q=await pool.query("SELECT fixed_stake,max_open_trades,real_money_enabled,daily_loss_limit,max_trades_per_period,trade_period_minutes FROM execution_settings WHERE session_id=$1 AND account_id=$2",[req.sessionID,accountId]);
+    const r=q.rows[0]||{fixed_stake:1,max_open_trades:1,real_money_enabled:false,daily_loss_limit:10,max_trades_per_period:20,trade_period_minutes:1440};
+    res.json({fixedStake:Number(r.fixed_stake),maxOpenTrades:Number(r.max_open_trades),realMoneyEnabled:Boolean(r.real_money_enabled),dailyLossLimit:Number(r.daily_loss_limit),maxTradesPerPeriod:Number(r.max_trades_per_period),tradePeriodMinutes:Number(r.trade_period_minutes)});
   } catch { res.status(500).json({error:"Could not load execution settings."}); }
 });
 
@@ -185,8 +185,11 @@ app.post("/api/execution-settings/:accountId", requireAuth, async (req,res) => {
   const fixedStake=Number(req.body?.fixedStake);
   const maxOpenTrades=Number(req.body?.maxOpenTrades);
   const realMoneyEnabled=req.body?.realMoneyEnabled===true;
-  if (!accountId || !Number.isFinite(fixedStake) || fixedStake<0.35 || fixedStake>10 || !Number.isInteger(maxOpenTrades) || maxOpenTrades<1 || maxOpenTrades>5)
-    return res.status(400).json({error:"Fixed stake must be 0.35–10 and simultaneous trades must be 1–5."});
+  const dailyLossLimit=Number(req.body?.dailyLossLimit??10);
+  const maxTradesPerPeriod=Number(req.body?.maxTradesPerPeriod??20);
+  const tradePeriodMinutes=Number(req.body?.tradePeriodMinutes??1440);
+  if (!accountId || !Number.isFinite(fixedStake) || fixedStake<0.35 || fixedStake>10 || !Number.isInteger(maxOpenTrades) || maxOpenTrades<1 || maxOpenTrades>5 || !Number.isFinite(dailyLossLimit) || dailyLossLimit<0.5 || dailyLossLimit>1000 || !Number.isInteger(maxTradesPerPeriod) || maxTradesPerPeriod<1 || maxTradesPerPeriod>100 || ![15,30,60,240,1440].includes(tradePeriodMinutes))
+    return res.status(400).json({error:"Stake must be 0.35–10; simultaneous trades 1–5; daily loss limit 0.5–1000; trades per period 1–100; period must be 15, 30, 60, 240 or 1440 minutes."});
   try {
     const accountsResponse=await fetch("https://api.derivws.com/trading/v1/options/accounts",{headers:{Authorization:`Bearer ${req.session.derivToken}`}});
     const accountsJson=await accountsResponse.json();
@@ -195,11 +198,11 @@ app.post("/api/execution-settings/:accountId", requireAuth, async (req,res) => {
     const accountType=String(account?.account_type||(account?.is_virtual===true?"demo":account?.is_virtual===false?"real":"unknown")).toLowerCase();
     if(!account || !["demo","real"].includes(accountType)) return res.status(403).json({error:"Account ownership could not be verified."});
     if(accountType!=="real" && realMoneyEnabled) return res.status(400).json({error:"Real-money mode can only be enabled on a verified real account."});
-    await pool.query(`INSERT INTO execution_settings(session_id,account_id,fixed_stake,max_open_trades,real_money_enabled,updated_at)
-      VALUES($1,$2,$3,$4,$5,NOW())
-      ON CONFLICT(session_id,account_id) DO UPDATE SET fixed_stake=EXCLUDED.fixed_stake,max_open_trades=EXCLUDED.max_open_trades,real_money_enabled=EXCLUDED.real_money_enabled,updated_at=NOW()`,
-      [req.sessionID,accountId,fixedStake,maxOpenTrades,realMoneyEnabled]);
-    res.json({saved:true,fixedStake,maxOpenTrades,realMoneyEnabled});
+    await pool.query(`INSERT INTO execution_settings(session_id,account_id,fixed_stake,max_open_trades,real_money_enabled,daily_loss_limit,max_trades_per_period,trade_period_minutes,updated_at)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,NOW())
+      ON CONFLICT(session_id,account_id) DO UPDATE SET fixed_stake=EXCLUDED.fixed_stake,max_open_trades=EXCLUDED.max_open_trades,real_money_enabled=EXCLUDED.real_money_enabled,daily_loss_limit=EXCLUDED.daily_loss_limit,max_trades_per_period=EXCLUDED.max_trades_per_period,trade_period_minutes=EXCLUDED.trade_period_minutes,updated_at=NOW()`,
+      [req.sessionID,accountId,fixedStake,maxOpenTrades,realMoneyEnabled,dailyLossLimit,maxTradesPerPeriod,tradePeriodMinutes]);
+    res.json({saved:true,fixedStake,maxOpenTrades,realMoneyEnabled,dailyLossLimit,maxTradesPerPeriod,tradePeriodMinutes});
   } catch(e) { res.status(502).json({error:e.message||"Could not save execution settings."}); }
 });
 
