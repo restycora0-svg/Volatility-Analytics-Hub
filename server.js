@@ -145,9 +145,53 @@ async function ensureRiskSchema() {
     );
     CREATE INDEX IF NOT EXISTS risk_reservations_session_account_idx
       ON risk_reservations(session_id, account_id, trade_date);
+    CREATE TABLE IF NOT EXISTS execution_settings (
+      session_id TEXT NOT NULL,
+      account_id TEXT NOT NULL,
+      fixed_stake NUMERIC(18,8) NOT NULL DEFAULT 1,
+      max_open_trades INTEGER NOT NULL DEFAULT 1 CHECK (max_open_trades BETWEEN 1 AND 5),
+      real_money_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (session_id, account_id)
+    );
   `);
 }
 const utcDate = () => new Date().toISOString().slice(0,10);
+
+app.get("/api/execution-settings/:accountId", requireAuth, async (req,res) => {
+  if (!pool) return res.status(503).json({error:"Persistent settings database is unavailable."});
+  try {
+    const accountId=String(req.params.accountId);
+    const q=await pool.query("SELECT fixed_stake,max_open_trades,real_money_enabled FROM execution_settings WHERE session_id=$1 AND account_id=$2",[req.sessionID,accountId]);
+    const r=q.rows[0]||{fixed_stake:1,max_open_trades:1,real_money_enabled:false};
+    res.json({fixedStake:Number(r.fixed_stake),maxOpenTrades:Number(r.max_open_trades),realMoneyEnabled:Boolean(r.real_money_enabled)});
+  } catch { res.status(500).json({error:"Could not load execution settings."}); }
+});
+
+app.post("/api/execution-settings/:accountId", requireAuth, async (req,res) => {
+  if (!pool) return res.status(503).json({error:"Persistent settings database is unavailable."});
+  const accountId=String(req.params.accountId);
+  const fixedStake=Number(req.body?.fixedStake);
+  const maxOpenTrades=Number(req.body?.maxOpenTrades);
+  const realMoneyEnabled=req.body?.realMoneyEnabled===true;
+  if (!accountId || !Number.isFinite(fixedStake) || fixedStake<0.35 || fixedStake>10 || !Number.isInteger(maxOpenTrades) || maxOpenTrades<1 || maxOpenTrades>5)
+    return res.status(400).json({error:"Fixed stake must be 0.35–10 and simultaneous trades must be 1–5."});
+  try {
+    const accountsResponse=await fetch("https://api.derivws.com/trading/v1/options/accounts",{headers:{Authorization:`Bearer ${req.session.derivToken}`}});
+    const accountsJson=await accountsResponse.json();
+    const raw=accountsJson.data?.accounts||accountsJson.data||[];
+    const account=(Array.isArray(raw)?raw:[]).find(x=>String(x.account_id||x.id)===accountId);
+    const accountType=String(account?.account_type||(account?.is_virtual===true?"demo":account?.is_virtual===false?"real":"unknown")).toLowerCase();
+    if(!account || !["demo","real"].includes(accountType)) return res.status(403).json({error:"Account ownership could not be verified."});
+    if(accountType!=="real" && realMoneyEnabled) return res.status(400).json({error:"Real-money mode can only be enabled on a verified real account."});
+    if(accountType==="real" && realMoneyEnabled) return res.status(423).json({error:"Real-money switch is recorded only after the server execution gateway is active. Real orders remain locked during gateway implementation."});
+    await pool.query(`INSERT INTO execution_settings(session_id,account_id,fixed_stake,max_open_trades,real_money_enabled,updated_at)
+      VALUES($1,$2,$3,$4,FALSE,NOW())
+      ON CONFLICT(session_id,account_id) DO UPDATE SET fixed_stake=EXCLUDED.fixed_stake,max_open_trades=EXCLUDED.max_open_trades,real_money_enabled=FALSE,updated_at=NOW()`,
+      [req.sessionID,accountId,fixedStake,maxOpenTrades]);
+    res.json({saved:true,fixedStake,maxOpenTrades,realMoneyEnabled:false});
+  } catch(e) { res.status(502).json({error:e.message||"Could not save execution settings."}); }
+});
 
 app.get("/api/risk/:accountId", requireAuth, async (req, res) => {
   if (!pool) return res.status(503).json({error:"Persistent risk database is unavailable."});
@@ -158,7 +202,7 @@ app.get("/api/risk/:accountId", requireAuth, async (req, res) => {
       [req.sessionID, accountId, utcDate()]
     );
     const row = q.rows[0] || {realized_pnl:0,trade_count:0,open_count:0};
-    res.json({date:utcDate(),realizedPnl:Number(row.realized_pnl),tradeCount:Number(row.trade_count),openCount:Number(row.open_count),maxStake:10,dailyLossLimit:10,maxTradesPerDay:20,maxOpenTrades:1});
+    const cfg=await pool.query("SELECT fixed_stake,max_open_trades,real_money_enabled FROM execution_settings WHERE session_id=$1 AND account_id=$2",[req.sessionID,accountId]); const setting=cfg.rows[0]||{fixed_stake:1,max_open_trades:1,real_money_enabled:false}; res.json({date:utcDate(),realizedPnl:Number(row.realized_pnl),tradeCount:Number(row.trade_count),openCount:Number(row.open_count),fixedStake:Number(setting.fixed_stake),maxStake:10,dailyLossLimit:10,maxTradesPerDay:20,maxOpenTrades:Number(setting.max_open_trades),realMoneyEnabled:Boolean(setting.real_money_enabled)});
   } catch {
     res.status(500).json({error:"Could not load persistent risk state."});
   }
@@ -176,6 +220,10 @@ app.post("/api/risk/reserve", requireAuth, async (req, res) => {
   try {
     await client.query("BEGIN");
     const date=utcDate();
+    const cfg=await client.query("SELECT fixed_stake,max_open_trades,real_money_enabled FROM execution_settings WHERE session_id=$1 AND account_id=$2 FOR UPDATE",[req.sessionID,accountId]);
+    const setting=cfg.rows[0]||{fixed_stake:1,max_open_trades:1,real_money_enabled:false};
+    if (Math.abs(stake-Number(setting.fixed_stake))>0.000001) throw new Error("Trade blocked: stake differs from your saved fixed stake.");
+    if (req.body?.accountType==="real") throw new Error("Real-money orders are locked until server-side execution gateway and recovery tests are complete.");
     await client.query(
       "INSERT INTO risk_daily(session_id,account_id,trade_date) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
       [req.sessionID,accountId,date]
@@ -187,7 +235,7 @@ app.post("/api/risk/reserve", requireAuth, async (req, res) => {
     const r=q.rows[0];
     if (Number(r.realized_pnl)<=-10) throw new Error("Daily loss limit reached. New trades are blocked.");
     if (Number(r.trade_count)>=20) throw new Error("Daily trade limit reached. New trades are blocked.");
-    if (Number(r.open_count)>=1) throw new Error("An open trade is already reserved. Wait for settlement.");
+    if (Number(r.open_count)>=Number(setting.max_open_trades)) throw new Error("Maximum simultaneous trades reached. Wait for a contract to settle.");
     const id=crypto.randomUUID();
     await client.query(
       "INSERT INTO risk_reservations(id,session_id,account_id,trade_date,symbol,direction,stake,status) VALUES($1,$2,$3,$4,$5,$6,$7,'reserved')",
