@@ -115,6 +115,144 @@ function requireAuth(req, res, next) {
   next();
 }
 
+
+// Durable risk ledger. Records are scoped to the authenticated browser session and Deriv account.
+async function ensureRiskSchema() {
+  if (!pool) return;
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS risk_daily (
+      session_id TEXT NOT NULL,
+      account_id TEXT NOT NULL,
+      trade_date DATE NOT NULL,
+      realized_pnl NUMERIC(18,8) NOT NULL DEFAULT 0,
+      trade_count INTEGER NOT NULL DEFAULT 0,
+      open_count INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (session_id, account_id, trade_date)
+    );
+    CREATE TABLE IF NOT EXISTS risk_reservations (
+      id UUID PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      account_id TEXT NOT NULL,
+      trade_date DATE NOT NULL,
+      symbol TEXT NOT NULL,
+      direction TEXT NOT NULL CHECK (direction IN ('CALL','PUT')),
+      stake NUMERIC(18,8) NOT NULL,
+      contract_id TEXT,
+      status TEXT NOT NULL CHECK (status IN ('reserved','open','settled','released')),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      settled_at TIMESTAMPTZ,
+      pnl NUMERIC(18,8)
+    );
+    CREATE INDEX IF NOT EXISTS risk_reservations_session_account_idx
+      ON risk_reservations(session_id, account_id, trade_date);
+  `);
+}
+const utcDate = () => new Date().toISOString().slice(0,10);
+
+app.get("/api/risk/:accountId", requireAuth, async (req, res) => {
+  if (!pool) return res.status(503).json({error:"Persistent risk database is unavailable."});
+  try {
+    const accountId = String(req.params.accountId);
+    const q = await pool.query(
+      "SELECT realized_pnl, trade_count, open_count FROM risk_daily WHERE session_id=$1 AND account_id=$2 AND trade_date=$3",
+      [req.sessionID, accountId, utcDate()]
+    );
+    const row = q.rows[0] || {realized_pnl:0,trade_count:0,open_count:0};
+    res.json({date:utcDate(),realizedPnl:Number(row.realized_pnl),tradeCount:Number(row.trade_count),openCount:Number(row.open_count),maxStake:10,dailyLossLimit:10,maxTradesPerDay:20,maxOpenTrades:1});
+  } catch {
+    res.status(500).json({error:"Could not load persistent risk state."});
+  }
+});
+
+app.post("/api/risk/reserve", requireAuth, async (req, res) => {
+  if (!pool) return res.status(503).json({error:"Persistent risk database is unavailable."});
+  const accountId=String(req.body?.accountId||"");
+  const stake=Number(req.body?.stake);
+  const symbol=String(req.body?.symbol||"");
+  const direction=String(req.body?.direction||"").toUpperCase();
+  if (!accountId || !symbol || !["CALL","PUT"].includes(direction) || !Number.isFinite(stake) || stake<=0 || stake>10)
+    return res.status(400).json({error:"Invalid risk reservation. Stake must be above zero and no more than 10 account units."});
+  const client=await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const date=utcDate();
+    await client.query(
+      "INSERT INTO risk_daily(session_id,account_id,trade_date) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
+      [req.sessionID,accountId,date]
+    );
+    const q=await client.query(
+      "SELECT realized_pnl,trade_count,open_count FROM risk_daily WHERE session_id=$1 AND account_id=$2 AND trade_date=$3 FOR UPDATE",
+      [req.sessionID,accountId,date]
+    );
+    const r=q.rows[0];
+    if (Number(r.realized_pnl)<=-10) throw new Error("Daily loss limit reached. New trades are blocked.");
+    if (Number(r.trade_count)>=20) throw new Error("Daily trade limit reached. New trades are blocked.");
+    if (Number(r.open_count)>=1) throw new Error("An open trade is already reserved. Wait for settlement.");
+    const id=crypto.randomUUID();
+    await client.query(
+      "INSERT INTO risk_reservations(id,session_id,account_id,trade_date,symbol,direction,stake,status) VALUES($1,$2,$3,$4,$5,$6,$7,'reserved')",
+      [id,req.sessionID,accountId,date,symbol,direction,stake]
+    );
+    await client.query(
+      "UPDATE risk_daily SET trade_count=trade_count+1,open_count=open_count+1 WHERE session_id=$1 AND account_id=$2 AND trade_date=$3",
+      [req.sessionID,accountId,date]
+    );
+    await client.query("COMMIT");
+    res.json({reservationId:id,allowed:true});
+  } catch(e) {
+    await client.query("ROLLBACK").catch(()=>{});
+    res.status(403).json({error:e.message||"Risk reservation rejected."});
+  } finally { client.release(); }
+});
+
+app.post("/api/risk/:reservationId/release", requireAuth, async (req,res) => {
+  if (!pool) return res.status(503).json({error:"Persistent risk database is unavailable."});
+  const client=await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const q=await client.query(
+      "UPDATE risk_reservations SET status='released' WHERE id=$1 AND session_id=$2 AND status='reserved' RETURNING account_id,trade_date",
+      [req.params.reservationId,req.sessionID]
+    );
+    if(q.rowCount){
+      await client.query(
+        "UPDATE risk_daily SET open_count=GREATEST(0,open_count-1),trade_count=GREATEST(0,trade_count-1) WHERE session_id=$1 AND account_id=$2 AND trade_date=$3",
+        [req.sessionID,q.rows[0].account_id,q.rows[0].trade_date]
+      );
+    }
+    await client.query("COMMIT");
+    res.json({released:Boolean(q.rowCount)});
+  } catch {
+    await client.query("ROLLBACK").catch(()=>{});
+    res.status(500).json({error:"Could not release risk reservation."});
+  } finally {client.release();}
+});
+
+app.post("/api/risk/:reservationId/settle", requireAuth, async (req,res) => {
+  if (!pool) return res.status(503).json({error:"Persistent risk database is unavailable."});
+  const pnl=Number(req.body?.pnl);
+  if(!Number.isFinite(pnl)) return res.status(400).json({error:"A valid settlement P/L is required."});
+  const client=await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const q=await client.query(
+      "UPDATE risk_reservations SET status='settled',settled_at=NOW(),pnl=$3 WHERE id=$1 AND session_id=$2 AND status IN ('reserved','open') RETURNING account_id,trade_date",
+      [req.params.reservationId,req.sessionID,pnl]
+    );
+    if(q.rowCount){
+      await client.query(
+        "UPDATE risk_daily SET open_count=GREATEST(0,open_count-1),realized_pnl=realized_pnl+$4 WHERE session_id=$1 AND account_id=$2 AND trade_date=$3",
+        [req.sessionID,q.rows[0].account_id,q.rows[0].trade_date,pnl]
+      );
+    }
+    await client.query("COMMIT");
+    res.json({settled:Boolean(q.rowCount)});
+  } catch {
+    await client.query("ROLLBACK").catch(()=>{});
+    res.status(500).json({error:"Could not persist trade settlement."});
+  } finally {client.release();}
+});
+
 app.get("/api/session", (req, res) => res.json({
   connected: Boolean(req.session.derivToken),
   expiresAt: req.session.tokenExpiresAt || null
@@ -166,7 +304,16 @@ app.post("/api/accounts/:accountId/otp", requireAuth, async (req, res) => {
 
 app.post("/auth/logout", (req, res) => req.session.destroy(() => res.json({ ok: true })));
 app.get("*", (_req, res) => res.sendFile(process.cwd() + "/public/index.html"));
-app.listen(PORT, () => console.log(`Deriv Hybrid running on port ${PORT}; persistent sessions: ${Boolean(pool)}`));
+if (pool) {
+  ensureRiskSchema().then(() => {
+    app.listen(PORT, () => console.log(`Deriv Hybrid running on port ${PORT}; persistent sessions and risk ledger: enabled`));
+  }).catch(err => {
+    console.error("Database schema initialisation failed:", err.message);
+    process.exit(1);
+  });
+} else {
+  app.listen(PORT, () => console.log(`Deriv Hybrid running on port ${PORT}; persistent sessions: false`));
+}
 
 process.on("SIGTERM", async () => {
   if (pool) await pool.end().catch(() => {});
