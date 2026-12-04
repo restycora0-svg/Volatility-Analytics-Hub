@@ -62,128 +62,157 @@ $("paperCapture").onclick=()=>{if(!state.ws||state.ws.readyState!==WebSocket.OPE
 $("btSymbol").onchange=()=>{const chosen=$("btSymbol").value;if(chosen&&chosen!==state.symbol&&state.symbols.some(s=>(s.underlying_symbol||s.symbol)===chosen))selectSymbol(chosen);};
 $("runBacktest").onclick=async()=>{const button=$("runBacktest");if(state.backtestPending)return;if(!state.ws||state.ws.readyState!==WebSocket.OPEN){$("btStatus").textContent="Connect your Deriv account first. Historical replay uses the public market-data connection.";return;}const symbol=$("btSymbol").value||state.symbol;if(!symbol){$("btStatus").textContent="Select a Volatility Index first.";return;}const count=+$("btCount").value||10000;state.backtestRequestedCount=count;state.backtestStartEpoch=Math.floor(Date.now()/1000)-30*86400;state.backtestEndEpoch="latest";state.backtestTicks=[];state.backtestPending=true;button.disabled=true;button.textContent="Loading history…";$("btStatus").textContent="Requesting historical ticks in pages of up to 2,000 for "+marketName(symbol)+"…";logActivity("INFO","Backtest started: "+marketName(symbol)+", target "+count.toLocaleString()+" ticks, 30-day lookback, "+$("btDuration").value+"-tick duration.");$("btJournal").innerHTML="";armBacktestTimeout();try{requestBacktestPage("latest");}catch(e){clearTimeout(state.backtestTimer);state.backtestTimer=null;state.backtestPending=false;button.disabled=false;button.textContent="Run backtest";$("btStatus").textContent=e.message;}};
 function patternFeatures(p,i){
- const scale=(i)=>{
-  let sum=0,n=0;for(let j=i-20;j<i;j++){sum+=Math.abs(p[j]-p[j-1]);n++;}
-  return n?sum/n:0;
- };
- const unit=scale(i)||Number.EPSILON;
- const mom3=(p[i]-p[i-3])/(unit*3),mom10=(p[i]-p[i-10])/(unit*10);
- const m3=mom3>0.35?"U":mom3< -0.35?"D":"F";
- const m10=mom10>0.2?"U":mom10< -0.2?"D":"F";
- let short=0,long=0,up=0,down=0;
- for(let j=i-5;j<i;j++)short+=Math.abs(p[j]-p[j-1]);
- for(let j=i-20;j<i;j++){long+=Math.abs(p[j]-p[j-1]);if(p[j]>p[j-1])up++;else if(p[j]<p[j-1])down++;}
- const ratio=long?((short/5)/(long/20)):1;
- const vol=ratio>1.35?"H":ratio<0.75?"L":"N";
- const flow=up-down>2?"U":down-up>2?"D":"B";
- const window=p.slice(i-20,i),lo=Math.min(...window),hi=Math.max(...window),pos=hi===lo?0.5:(p[i]-lo)/(hi-lo);
- const location=pos<0.33?"L":pos>0.67?"H":"M";
- return [m3,m10,vol,flow,location].join("|");
+ const avg=(from,to)=>{let z=0;for(let j=from;j<to;j++)z+=Math.abs(p[j]-p[j-1]);return z/Math.max(1,to-from);};
+ const m3=p[i]-p[i-3],m10=p[i]-p[i-10],base=avg(i-20,i)||Number.EPSILON;
+ const momentum=m3>base*0.8&&m10>base*1.5?"UP":m3< -base*0.8&&m10< -base*1.5?"DOWN":"MIX";
+ const shortVol=avg(i-5,i),longVol=avg(i-20,i),ratio=longVol?shortVol/longVol:1;
+ const volatility=ratio>1.4?"HIGH":ratio<0.7?"LOW":"NORMAL";
+ let up=0,down=0;for(let j=i-20;j<i;j++){if(p[j]>p[j-1])up++;else if(p[j]<p[j-1])down++;}
+ const flow=up-down>3?"BUY":down-up>3?"SELL":"BALANCED";
+ const w=p.slice(i-20,i),lo=Math.min(...w),hi=Math.max(...w),pos=hi===lo?0.5:(p[i]-lo)/(hi-lo);
+ const location=pos<0.3?"LOW":pos>0.7?"HIGH":"MID";
+ let path=0;for(let j=i-10;j<i;j++)path+=Math.abs(p[j]-p[j-1]);
+ const efficiency=path?Math.abs(m10)/path:0;
+ const trend=efficiency>0.55?(m10>0?"UP":"DOWN"):"RANGE";
+ const reversal=(m3*m10<0&&Math.abs(m3)>base*0.8)?"REVERSAL":"CONTINUATION";
+ return [momentum,volatility,flow,location,trend,reversal].join("|");
 }
 function wilsonLower(w,n){
  if(!n)return 0;const z=1.96,p=w/n,d=1+z*z/n;
  return (p+z*z/(2*n)-z*Math.sqrt((p*(1-p)+z*z/(4*n))/n))/d;
 }
-async function runTickReplayForDuration(durationOverride){
- const ticks=state.backtestTicks;
- if(ticks.length<500){$("btStatus").textContent="At least 500 valid ticks are required for pattern discovery. Deriv returned "+ticks.length+".";logActivity("WARNING","Pattern learning stopped: fewer than 500 ticks.");return;}
- const duration=durationOverride||+$("btDuration").value||5,stake=+$("btStake").value||1,symbol=$("btSymbol").value||state.symbol;
- if(!Number.isFinite(stake)||stake<=0)throw Error("Enter a valid positive research stake.");
- $("btStatus").textContent="Building chronological walk-forward tests…";
- const samples=(state.quoteSamples.length?state.quoteSamples:await dbAll("quotes")).filter(x=>x.symbol===symbol&&x.duration===duration&&x.stake>0&&x.payout>x.stake);
- const byDir={CALL:[],PUT:[]};samples.forEach(x=>byDir[x.direction]?.push(x.payout/x.stake));
- const median=a=>{if(!a.length)return null;const z=[...a].sort((x,y)=>x-y);return z[Math.floor(z.length/2)];};
- const ratios={CALL:median(byDir.CALL),PUT:median(byDir.PUT)};
- const prices=ticks.map(x=>x.q),observations=[];
- for(let i=21;i<ticks.length-duration-1;i++){const delta=prices[i+duration]-prices[i];if(!Number.isFinite(delta)||delta===0)continue;observations.push({i,key:patternFeatures(prices,i),direction:delta>0?"CALL":"PUT",time:ticks[i].t});}
- if(observations.length<200)throw Error("Too few usable labelled observations for walk-forward validation ("+observations.length+"). Collect more tick history.");
+async function runTickReplayForDuration(duration,entryDelay,signalValidity,features,samples,stake,symbol){
+ const ticks=state.backtestTicks,prices=ticks.map(x=>x.q);
+ if(ticks.length<500)throw Error("At least 500 valid ticks are required for pattern discovery.");
+ const quoteFor=(direction,entryTime)=>{
+  let best=null,bestGap=31;
+  for(const q of samples){
+   if(q.symbol!==symbol||q.duration!==duration||q.direction!==direction||Math.abs(Number(q.stake)-stake)>0.02||!(q.payout>q.stake))continue;
+   const gap=Math.abs(Number(q.epoch)-Number(entryTime));
+   if(gap<bestGap){best=q;bestGap=gap;}
+  }
+  return best?{...best,timeGap:bestGap}:null;
+ };
+ const observations=[];
+ for(let i=21;i<ticks.length-entryDelay-duration-1;i++){
+  const entryIndex=i+entryDelay,delta=prices[entryIndex+duration]-prices[entryIndex];
+  if(!Number.isFinite(delta)||delta===0)continue;
+  observations.push({signalIndex:i,entryIndex,key:features[i],actualDirection:delta>0?"CALL":"PUT",time:ticks[entryIndex].t});
+ }
+ if(observations.length<200)throw Error("Too few labelled observations for "+duration+" ticks / delay "+entryDelay+" ("+observations.length+").");
  const boundaries=[0.40,0.55,0.70,0.85,1.00].map(x=>Math.floor(ticks.length*x));
- const folds=[],patternTotals=new Map(),allTrades=[];
- const learn=(training)=>{
+ const folds=[],patternTotals=new Map(),allTrades=[],skip={weakPattern:0,expired:0,confirmationFailed:0,noMatchedQuote:0,negativeExpectedValue:0,overlap:0};
+ const learn=training=>{
   const groups=new Map();
-  for(const o of training){if(!groups.has(o.key))groups.set(o.key,{CALL:0,PUT:0,total:0});const g=groups.get(o.key);g[o.direction]++;g.total++;}
+  for(const o of training){
+   if(!groups.has(o.key))groups.set(o.key,{CALL:0,PUT:0,total:0});
+   const g=groups.get(o.key);g[o.actualDirection]++;g.total++;
+  }
   const learned=new Map();
-  for(const [key,g] of groups){const direction=g.CALL>=g.PUT?"CALL":"PUT",wins=g[direction],rate=wins/g.total;
-   if(g.total>=25&&rate>=0.55&&wilsonLower(wins,g.total)>0.40)learned.set(key,{key,direction,train:g.total,trainWins:wins,trainRate:rate,trainLower:wilsonLower(wins,g.total)});
+  for(const [key,g] of groups){
+   const direction=g.CALL>=g.PUT?"CALL":"PUT",wins=g[direction],rate=wins/g.total,lower=wilsonLower(wins,g.total);
+   if(g.total>=25&&rate>=0.55&&lower>0.40)learned.set(key,{key,direction,train:g.total,trainWins:wins,trainRate:rate,trainLower:lower});
   }
   return learned;
  };
- let lastTradeIndex=-Infinity;
  for(let fold=0;fold<4;fold++){
   const trainEnd=boundaries[fold],testEnd=boundaries[fold+1];
-  const training=observations.filter(o=>o.i+duration<trainEnd),testing=observations.filter(o=>o.i>=trainEnd&&o.i+duration<testEnd);
+  const training=observations.filter(o=>o.entryIndex+duration<trainEnd&&o.signalIndex%Math.max(1,duration)===0);
+  const testing=observations.filter(o=>o.signalIndex>=trainEnd&&o.entryIndex+duration<testEnd);
   if(training.length<100||!testing.length)continue;
-  const learned=learn(training),foldTrades=[];
-  for(const o of testing){const model=learned.get(o.key);if(!model||o.i<lastTradeIndex+duration)continue;lastTradeIndex=o.i;
-   const won=o.direction===model.direction,ratio=ratios[model.direction],pnl=ratio===null?null:(won?stake*(ratio-1):-stake);
-   const trade={key:o.key,direction:model.direction,won,index:o.i,time:o.time,entry:prices[o.i],expiry:prices[o.i+duration],fold:fold+1,trainObservations:model.train,trainWins:model.trainWins,trainRate:model.trainRate,trainWilsonLower:model.trainLower,ratio,pnl};
+  const learned=learn(training),foldTrades=[],foldSkip={weak:0,expired:0,confirmation:0,noQuote:0,negativeEV:0,overlap:0};
+  let lastTradeIndex=-Infinity;
+  for(const o of testing){
+   const model=learned.get(o.key);
+   if(!model){skip.weakPattern++;foldSkip.weak++;continue;}
+   if(entryDelay>signalValidity){skip.expired++;foldSkip.expired++;continue;}
+   const entryIndex=o.entryIndex,confirmMove=prices[entryIndex]-prices[o.signalIndex];
+   if(entryDelay>0&&((model.direction==="CALL"&&confirmMove<=0)||(model.direction==="PUT"&&confirmMove>=0))){
+    skip.confirmationFailed++;foldSkip.confirmation++;continue;
+   }
+   const quote=quoteFor(model.direction,ticks[entryIndex].t);
+   if(!quote){skip.noMatchedQuote++;foldSkip.noQuote++;continue;}
+   const expectedValue=model.trainRate*Number(quote.payout)-Number(quote.stake);
+   const conservativeEV=model.trainLower*Number(quote.payout)-Number(quote.stake);
+   if(!(expectedValue>0)){skip.negativeExpectedValue++;foldSkip.negativeEV++;continue;}
+   if(entryIndex<lastTradeIndex+duration){skip.overlap++;foldSkip.overlap++;continue;}
+   lastTradeIndex=entryIndex;
+   const won=o.actualDirection===model.direction;
+   const pnl=won?Number(quote.payout)-Number(quote.stake):-Number(quote.stake);
+   const trade={key:o.key,direction:model.direction,won,signalIndex:o.signalIndex,index:entryIndex,time:o.time,entry:prices[entryIndex],expiry:prices[entryIndex+duration],fold:fold+1,entryDelay,signalValidity,duration,trainObservations:model.train,trainWins:model.trainWins,trainRate:model.trainRate,trainWilsonLower:model.trainLower,expectedValue,conservativeEV,quoteStake:Number(quote.stake),quotePayout:Number(quote.payout),quoteEpoch:Number(quote.epoch),quoteTimeGap:quote.timeGap,pnl};
    foldTrades.push(trade);allTrades.push(trade);
-   const patternId=o.key+"|"+model.direction;if(!patternTotals.has(patternId))patternTotals.set(patternId,{key:o.key,direction:model.direction,folds:new Set(),trades:0,wins:0,net:0,calibrated:0});
-   const total=patternTotals.get(patternId);total.folds.add(fold+1);total.trades++;if(won)total.wins++;if(pnl!==null){total.net+=pnl;total.calibrated++;}
+   const patternId=o.key+"|"+model.direction;
+   if(!patternTotals.has(patternId))patternTotals.set(patternId,{key:o.key,direction:model.direction,folds:new Set(),trades:0,wins:0,net:0,calibrated:0,conservativePositive:0});
+   const total=patternTotals.get(patternId);total.folds.add(fold+1);total.trades++;if(won)total.wins++;total.net+=pnl;total.calibrated++;if(conservativeEV>0)total.conservativePositive++;
   }
-  const wins=foldTrades.filter(t=>t.won).length,calibrated=foldTrades.filter(t=>t.pnl!==null),net=calibrated.reduce((a,t)=>a+t.pnl,0),grossWin=calibrated.reduce((a,t)=>a+Math.max(0,t.pnl),0),grossLoss=calibrated.reduce((a,t)=>a+Math.max(0,-t.pnl),0);
-  folds.push({fold:fold+1,trainingObservations:training.length,testObservations:testing.length,trades:foldTrades.length,wins,winRate:foldTrades.length?wins/foldTrades.length:0,net,calibrated:calibrated.length,profitFactor:grossLoss?grossWin/grossLoss:(grossWin?Infinity:0)});
+  const wins=foldTrades.filter(t=>t.won).length,net=foldTrades.reduce((a,t)=>a+t.pnl,0),grossWin=foldTrades.reduce((a,t)=>a+Math.max(0,t.pnl),0),grossLoss=foldTrades.reduce((a,t)=>a+Math.max(0,-t.pnl),0);
+  folds.push({fold:fold+1,trainingObservations:training.length,testObservations:testing.length,trades:foldTrades.length,wins,winRate:foldTrades.length?wins/foldTrades.length:0,net,calibrated:foldTrades.length,profitFactor:grossLoss?grossWin/grossLoss:(grossWin?Infinity:0),skipped:foldSkip});
  }
- const ranked=[...patternTotals.values()].map(x=>({...x,folds:[...x.folds],winRate:x.trades?x.wins/x.trades:0,lower:wilsonLower(x.wins,x.trades),expectancy:x.calibrated?x.net/x.calibrated:null})).sort((a,b)=>(b.expectancy??-Infinity)-(a.expectancy??-Infinity)||b.lower-a.lower||b.trades-a.trades);
-
- const priorRuns=(await dbAll("runs")).filter(r=>r.symbol===symbol&&r.duration===duration).sort((a,b)=>String(b.trainedAt).localeCompare(String(a.trainedAt)));
- const previous=priorRuns[0]||null;
- const previousPatterns=new Map((previous?.patternSnapshot||[]).map(p=>[p.key+"|"+p.direction,p]));
+ const ranked=[...patternTotals.values()].map(x=>({...x,folds:[...x.folds],winRate:x.trades?x.wins/x.trades:0,lower:wilsonLower(x.wins,x.trades),expectancy:x.calibrated?x.net/x.calibrated:null,conservativeCoverage:x.trades?x.conservativePositive/x.trades:0})).sort((a,b)=>(b.expectancy??-Infinity)-(a.expectancy??-Infinity)||b.lower-a.lower||b.trades-a.trades);
+ const priorRuns=(await dbAll("runs")).filter(r=>r.symbol===symbol&&r.duration===duration&&r.entryDelay===entryDelay&&r.signalValidity===signalValidity).sort((a,b)=>String(b.trainedAt).localeCompare(String(a.trainedAt)));
+ const previous=priorRuns[0]||null,previousPatterns=new Map((previous?.patternSnapshot||[]).map(p=>[p.key+"|"+p.direction,p]));
  const currentPatterns=new Map(ranked.map(p=>[p.key+"|"+p.direction,p]));
  const comparison={new:[],improved:[],deteriorating:[],stable:[],disappeared:[]};
  for(const [id,p] of currentPatterns){
-  const old=previousPatterns.get(id);
-  if(!old){comparison.new.push(p);continue;}
-  const oldRate=Number(old.winRate)||0,oldLower=Number(old.wilsonLower95)||0;
-  const delta=(p.winRate-oldRate)*100,lowerDelta=(p.lower-oldLower)*100;
+  const old=previousPatterns.get(id);if(!old){comparison.new.push(p);continue;}
+  const delta=(p.winRate-(Number(old.winRate)||0))*100,lowerDelta=(p.lower-(Number(old.wilsonLower95)||0))*100;
   if(delta>=3&&lowerDelta>=-1)comparison.improved.push({...p,delta});
   else if(delta<=-3||lowerDelta<=-4)comparison.deteriorating.push({...p,delta});
   else comparison.stable.push({...p,delta});
  }
  for(const [id,p] of previousPatterns)if(!currentPatterns.has(id))comparison.disappeared.push(p);
- const comparisonRows=[["NEW",comparison.new],["IMPROVED",comparison.improved],["DETERIORATING",comparison.deteriorating],["STABLE / MIXED",comparison.stable],["NOT REDISCOVERED",comparison.disappeared]].map(([label,items])=>"<div class='trade'><b>"+label+"</b> · "+items.length+(items.length?": "+items.slice(0,8).map(p=>escapeHtml(p.direction+" "+p.key+(Number.isFinite(p.delta)?" ("+(p.delta>0?"+":"")+p.delta.toFixed(1)+" percentage points)":""))).join(" · "):"")+"</div>").join("");
- const comparisonHtml="<div class='trade'><b>Comparison with previous run</b> · "+(previous?escapeHtml(new Date(previous.trainedAt).toLocaleString()):"First run for this index and duration")+"</div>"+comparisonRows;
- const total=allTrades.length,wins=allTrades.filter(t=>t.won).length,losses=total-wins,calibrated=allTrades.filter(t=>t.pnl!==null),net=calibrated.reduce((a,t)=>a+t.pnl,0),grossWin=calibrated.reduce((a,t)=>a+Math.max(0,t.pnl),0),grossLoss=calibrated.reduce((a,t)=>a+Math.max(0,-t.pnl),0);
- let peak=0,running=0,maxDD=0;for(const t of calibrated){running+=t.pnl;peak=Math.max(peak,running);maxDD=Math.max(maxDD,peak-running);}
- const pf=grossLoss?grossWin/grossLoss:(grossWin?Infinity:0),expectancy=calibrated.length?net/calibrated.length:null;
- const quoteReady=byDir.CALL.length>=10&&byDir.PUT.length>=10;
- const qualified=ranked.filter(x=>x.trades>=30&&x.folds.length>=3&&x.lower>0.50&&x.expectancy!==null&&x.expectancy>0&&quoteReady);
- const positiveFolds=folds.filter(x=>x.calibrated>0&&x.net>0).length;
- const promoted=quoteReady&&total>=100&&calibrated.length===total&&net>0&&pf>1&&expectancy>0&&positiveFolds>=3;
- $("btTrades").textContent=String(total);$("btWin").textContent=total?(100*wins/total).toFixed(1)+"%":"—";
- $("btNet").textContent=quoteReady?net.toFixed(2)+" "+(state.account?.currency||"units"):"Uncalibrated";
- $("btDD").textContent=quoteReady?maxDD.toFixed(2):"—";$("btPF").textContent=quoteReady?(Number.isFinite(pf)?pf.toFixed(2):"∞"):"—";
- $("btExp").textContent=quoteReady?expectancy.toFixed(3):"Uncalibrated";
- $("btQuotes").textContent=samples.length+" quotes ("+byDir.CALL.length+" CALL / "+byDir.PUT.length+" PUT)";
- $("btCoverage").textContent=observations.length?(100*total/observations.length).toFixed(1)+"%":"0%";
- $("btOosNet").textContent=quoteReady?net.toFixed(2)+" "+(state.account?.currency||"units"):"Uncalibrated";
- $("btOosWin").textContent=total?(100*wins/total).toFixed(1)+"% ("+total+")":"—";
- $("btCI").textContent=total?((100*wilsonLower(wins,total)).toFixed(1)+"% Wilson lower bound"):"—";
- const foldRows=folds.map(x=>"<div class='trade'><b>Walk-forward "+x.fold+"</b> · "+x.trades+" trades · "+(100*x.winRate).toFixed(1)+"% wins · "+(x.calibrated?("net "+x.net.toFixed(2)+" · PF "+(Number.isFinite(x.profitFactor)?x.profitFactor.toFixed(2):"∞")):"payouts uncalibrated")+"</div>").join("");
-  const patternRows=ranked.slice(0,30).map(x=>{const ex=allTrades.filter(t=>t.key===x.key&&t.direction===x.direction).slice(0,2);const detail=ex.map(t=>"tick "+t.index+" entry "+fmt(t.entry)+" expiry "+fmt(t.expiry)+" "+(t.won?"win":"loss")+" fold "+t.fold).join("; ");return "<div class='trade'><b>"+escapeHtml(x.direction)+"</b> · "+escapeHtml(x.key)+" · unseen "+x.wins+"/"+x.trades+" ("+(100*x.winRate).toFixed(1)+"%) · Wilson lower "+(100*x.lower).toFixed(1)+"% · "+x.folds.length+"/4 folds · "+(x.expectancy===null?"return uncalibrated":"expectancy "+x.expectancy.toFixed(3))+(qualified.includes(x)?" · QUALIFIED":"")+"<br><small>Examples: "+escapeHtml(detail||"none")+"</small></div>";}).join("");
- $("btJournal").innerHTML="<div class='trade'><b>Walk-forward fold results</b></div>"+(foldRows||"<div class='trade'>No valid folds.</div>")+"<div class='trade'><b>Pattern evidence and qualification</b></div>"+(patternRows||"No patterns qualified in this sample.")+comparisonHtml;
- const runId=symbol+"|"+duration+"|"+Date.now();
- const modelRecord={id:symbol+"|"+duration,symbol,duration,runId,trainedAt:new Date().toISOString(),tickCount:ticks.length,historyStart:ticks[0]?.t,historyEnd:ticks.at(-1)?.t,method:"expanding-walk-forward-4-fold-leakage-guarded",folds,quoteSamples:{total:samples.length,CALL:byDir.CALL.length,PUT:byDir.PUT.length},payoutRatios:ratios,validationTrades:total,validationWins:wins,netExpectancy:expectancy,profitFactor:Number.isFinite(pf)?pf:null,patternSnapshot:ranked.map(x=>({key:x.key,direction:x.direction,trades:x.trades,wins:x.wins,winRate:x.winRate,wilsonLower95:x.lower,folds:x.folds.length,expectancy:x.expectancy})),comparison:{new:comparison.new.length,improved:comparison.improved.length,deteriorating:comparison.deteriorating.length,stable:comparison.stable.length,disappeared:comparison.disappeared.length,previousRunId:previous?.runId||null},qualifiedPatterns:qualified.map(x=>({key:x.key,direction:x.direction,trades:x.trades,wins:x.wins,winRate:x.winRate,wilsonLower95:x.lower,positiveFolds:x.folds.length,net:x.net,expectancy:x.expectancy})),promoted};
- try{await dbPut("models",modelRecord);await dbAdd("runs",modelRecord);logActivity("SUCCESS","Research run archived locally as "+runId+". Previous runs are retained separately.");}catch(e){logActivity("WARNING","Could not persist complete research history: "+e.message);}
- const status=promoted?"RESEARCH PROMOTION CANDIDATE: aggregate walk-forward criteria passed. Keep paper-testing; this is not live-trading approval.":qualified.length?"Found "+qualified.length+" individually qualified research patterns, but the complete model did not pass all promotion gates.":"No patterns met the full qualification standard.";
- $("btStatus").textContent=status+" "+total+" non-overlapping walk-forward trades, "+wins+" wins / "+losses+" losses. "+folds.length+" chronological folds. Payout calibration: "+(quoteReady?"available from at least 10 captured quotes per direction":"INSUFFICIENT — need at least 10 CALL and 10 PUT quotes for this exact index and duration")+". Model key: "+symbol+" · "+duration+" ticks. Research only.";
- logActivity("SUCCESS","Walk-forward research complete for "+symbol+" / "+duration+" ticks: "+folds.length+" folds, "+total+" trades, "+qualified.length+" qualified patterns, model promotion "+(promoted?"candidate":"not approved")+".");
-}
-
-async function runTickReplay(){
- const durations=[5,10,15],symbol=$("btSymbol").value||state.symbol,results=[];
- $("btStatus").textContent="Comparing 5-, 10- and 15-tick expiry models independently…";
- for(const d of durations){
-  logActivity("INFO","Starting independent expiry experiment: "+marketName(symbol)+" / "+d+" ticks.");
-  await runTickReplayForDuration(d);
-  const record=await new Promise((resolve,reject)=>{const q=researchDB.transaction("models").objectStore("models").get(symbol+"|"+d);q.onsuccess=()=>resolve(q.result);q.onerror=()=>reject(q.error);});
-  if(record)results.push({duration:d,trades:record.validationTrades||0,wins:record.validationWins||0,winRate:record.validationTrades?record.validationWins/record.validationTrades:0,expectancy:record.netExpectancy,profitFactor:record.profitFactor,qualified:(record.qualifiedPatterns||[]).length,calibrated:record.quoteSamples?.CALL>=10&&record.quoteSamples?.PUT>=10});
+ const trades=allTrades.length,wins=allTrades.filter(t=>t.won).length,net=allTrades.reduce((a,t)=>a+t.pnl,0),grossWin=allTrades.reduce((a,t)=>a+Math.max(0,t.pnl),0),grossLoss=allTrades.reduce((a,t)=>a+Math.max(0,-t.pnl),0);
+ const pf=grossLoss?grossWin/grossLoss:(grossWin?Infinity:0),expectancy=trades?net/trades:null;
+ const positiveFolds=folds.filter(x=>x.trades>0&&x.net>0).length;
+ const qualified=ranked.filter(x=>x.trades>=30&&x.folds.length>=3&&x.lower>0.50&&x.expectancy>0&&x.conservativeCoverage>=0.5);
+ const riskProfiles=[];
+ for(const dailyStop of [stake*3,stake*5,stake*10]){
+  for(const maxPerHour of [3,5,10]){
+   const daily={};let period=[],pnl=0,peak=0,maxDD=0,taken=0,skippedDaily=0,skippedFrequency=0;
+   for(const t of allTrades){
+    const day=new Date(t.time*1000).toISOString().slice(0,10);
+    period=period.filter(x=>x.time>t.time-3600);
+    if((daily[day]||0)<=-dailyStop){skippedDaily++;continue;}
+    if(period.length>=maxPerHour){skippedFrequency++;continue;}
+    daily[day]=(daily[day]||0)+t.pnl;pnl+=t.pnl;period.push(t);taken++;peak=Math.max(peak,pnl);maxDD=Math.max(maxDD,peak-pnl);
+   }
+   riskProfiles.push({dailyLossLimit:+dailyStop.toFixed(2),maxTradesPerHour:maxPerHour,trades:taken,skippedDaily,skippedFrequency,net:pnl,maxDrawdown:maxDD,expectancy:taken?pnl/taken:null});
+  }
  }
- const rows=results.map(r=>"<div class='trade'><b>"+r.duration+" ticks</b> · "+r.trades+" trades · "+(100*r.winRate).toFixed(1)+"% wins · "+(r.expectancy===null||r.expectancy===undefined?"expectancy uncalibrated":"expectancy "+Number(r.expectancy).toFixed(3))+" · PF "+(r.profitFactor===null||r.profitFactor===undefined?"—":Number(r.profitFactor).toFixed(2))+" · "+r.qualified+" qualified patterns · "+(r.calibrated?"quote-calibrated":"payout uncalibrated")+"</div>").join("");
- $("btJournal").innerHTML+="<div class='trade'><b>Expiry comparison · same index and history</b></div>"+(rows||"<div class='trade'>No expiry results were saved.</div>");
- const eligible=results.filter(r=>r.calibrated&&r.expectancy!==null&&r.expectancy>0&&r.trades>=100).sort((a,b)=>b.expectancy-a.expectancy);
- $("btJournal").innerHTML+="<div class='trade'><b>Expiry research conclusion</b> · "+(eligible.length?eligible[0].duration+" ticks currently has the highest calibrated positive expectancy. This is a research leader only, not an execution approval.":"No expiry duration has enough calibrated evidence with positive expectancy. Avoid trading until evidence improves.")+"</div>";
- $("btStatus").textContent="Completed independent expiry comparison for "+marketName(symbol)+": 5, 10 and 15 ticks. Review each duration's calibration and out-of-sample results below.";
- logActivity("SUCCESS","Completed 5/10/15 tick expiry comparison for "+marketName(symbol)+". No duration is automatically approved for live trading.");
+ riskProfiles.sort((a,b)=>b.net-a.net||a.maxDrawdown-b.maxDrawdown);
+ const promoted=trades>=100&&net>0&&pf>1&&expectancy>0&&positiveFolds>=3&&qualified.length>0;
+ const comparisonRows=[["NEW",comparison.new],["IMPROVED",comparison.improved],["DETERIORATING",comparison.deteriorating],["STABLE / MIXED",comparison.stable],["NOT REDISCOVERED",comparison.disappeared]].map(([label,items])=>"<div class='trade'><b>"+label+"</b> · "+items.length+(items.length?": "+items.slice(0,6).map(p=>escapeHtml(p.direction+" "+p.key+(Number.isFinite(p.delta)?" ("+(p.delta>0?"+":"")+p.delta.toFixed(1)+" pp)":""))).join(" · "):"")+"</div>").join("");
+ const foldRows=folds.map(x=>"<div class='trade'><b>Fold "+x.fold+"</b> · "+x.trades+" selected · "+(100*x.winRate).toFixed(1)+"% wins · net "+fmt(x.net)+" · skipped weak "+x.skipped.weak+", confirmation "+x.skipped.confirmation+", no quote "+x.skipped.noQuote+", negative EV "+x.skipped.negativeEV+"</div>").join("");
+ const patternRows=ranked.slice(0,12).map(x=>{const ex=allTrades.filter(t=>t.key===x.key&&t.direction===x.direction).slice(0,2);const detail=ex.map(t=>"signal "+t.signalIndex+" → entry "+t.index+" @ "+fmt(t.entry)+" → expiry "+fmt(t.expiry)+" "+(t.won?"WIN":"LOSS")+" · quote age "+t.quoteTimeGap+"s").join("; ");return "<div class='trade'><b>"+escapeHtml(x.direction)+"</b> · "+escapeHtml(x.key)+" · "+x.wins+"/"+x.trades+" ("+(100*x.winRate).toFixed(1)+"%) · Wilson lower "+(100*x.lower).toFixed(1)+"% · "+x.folds.length+"/4 folds · EV "+fmt(x.expectancy)+(qualified.includes(x)?" · QUALIFIED":" · NOT QUALIFIED")+"<br><small>"+escapeHtml(detail)+"</small></div>";}).join("");
+ const modelId=symbol+"|"+duration+"|delay-"+entryDelay+"|valid-"+signalValidity,runId=modelId+"|"+Date.now();
+ const modelRecord={id:modelId,symbol,duration,entryDelay,signalValidity,runId,trainedAt:new Date().toISOString(),tickCount:ticks.length,historyStart:ticks[0]?.t,historyEnd:ticks.at(-1)?.t,method:"walk-forward-regime-reversal-entry-expiry-payout-filter-v2",folds,skip,validationTrades:trades,validationWins:wins,netExpectancy:expectancy,profitFactor:Number.isFinite(pf)?pf:null,patternSnapshot:ranked.map(x=>({key:x.key,direction:x.direction,trades:x.trades,wins:x.wins,winRate:x.winRate,wilsonLower95:x.lower,folds:x.folds.length,expectancy:x.expectancy})),comparison:{new:comparison.new.length,improved:comparison.improved.length,deteriorating:comparison.deteriorating.length,stable:comparison.stable.length,disappeared:comparison.disappeared.length,previousRunId:previous?.runId||null},riskProfiles,qualifiedPatterns:qualified.map(x=>({key:x.key,direction:x.direction,trades:x.trades,wins:x.wins,winRate:x.winRate,wilsonLower95:x.lower,folds:x.folds.length,expectancy:x.expectancy})),promoted};
+ await dbPut("models",modelRecord);await dbAdd("runs",modelRecord);
+ const status=promoted?"RESEARCH CANDIDATE ONLY — keep in paper validation.": "No strategy configuration passed the complete research gate.";
+ $("btJournal").innerHTML="<div class='trade'><b>"+duration+" ticks · "+entryDelay+" tick entry delay · "+signalValidity+" tick validity</b> · "+status+"</div><div class='trade'>Selected "+trades+" / "+observations.length+" labelled opportunities · "+wins+" wins · "+(trades?((100*wins/trades).toFixed(1)+"%"):"—")+" · net "+fmt(net)+" · PF "+(Number.isFinite(pf)?pf.toFixed(2):"∞")+" · expectancy "+fmt(expectancy)+"</div><div class='trade'><b>Walk-forward folds</b></div>"+(foldRows||"No valid folds.")+"<div class='trade'><b>Pattern reliability and examples</b></div>"+(patternRows||"No pattern survived the evidence filters.")+"<div class='trade'><b>Pattern changes vs previous matching configuration</b></div>"+comparisonRows+"<div class='trade'><b>Trade avoidance decisions</b> · weak pattern "+skip.weakPattern+" · expired "+skip.expired+" · confirmation failed "+skip.confirmationFailed+" · no time-matched quote "+skip.noMatchedQuote+" · negative expected value "+skip.negativeExpectedValue+" · overlapping "+skip.overlap+"</div>";
+ return {duration,entryDelay,signalValidity,trades,wins,winRate:trades?wins/trades:0,net,expectancy,profitFactor:pf,qualified:qualified.length,promoted,skip,riskProfiles,record:modelRecord};
+}
+async function runTickReplay(){
+ const ticks=state.backtestTicks;if(ticks.length<500)throw Error("At least 500 ticks are required.");
+ const symbol=$("btSymbol").value||state.symbol,stake=+$("btStake").value||1;
+ if(!Number.isFinite(stake)||stake<=0)throw Error("Enter a valid positive research stake.");
+ const samples=(await dbAll("quotes")).filter(q=>q.symbol===symbol&&q.stake>0&&q.payout>q.stake);
+ const prices=ticks.map(x=>x.q),features=Array(prices.length);
+ for(let i=21;i<prices.length;i++)features[i]=patternFeatures(prices,i);
+ const variants=[];
+ for(const duration of [5,10,15])for(const entryDelay of [0,1,2])for(const signalValidity of [1,2,3]){
+  if(entryDelay>signalValidity)continue;
+  $("btStatus").textContent="Testing "+duration+" ticks · "+entryDelay+" tick delay · "+signalValidity+" tick validity…";
+  logActivity("INFO","Research experiment: "+marketName(symbol)+" · expiry "+duration+" · entry delay "+entryDelay+" · validity "+signalValidity+".");
+  const result=await runTickReplayForDuration(duration,entryDelay,signalValidity,features,samples,stake,symbol);
+  variants.push(result);
+  $("btAdvanced").innerHTML=variants.map(r=>"<div class='trade'><b>"+r.duration+" ticks · delay "+r.entryDelay+" · validity "+r.signalValidity+"</b> · "+r.trades+" trades · "+(100*r.winRate).toFixed(1)+"% wins · net "+fmt(r.net)+" · EV "+fmt(r.expectancy)+" · PF "+(Number.isFinite(r.profitFactor)?r.profitFactor.toFixed(2):"∞")+" · "+r.qualified+" qualified · "+(r.promoted?"research candidate":"not approved")+"</div>").join("");
+ }
+ const best=variants.filter(x=>x.trades>=30&&x.expectancy>0&&x.qualified>0).sort((a,b)=>b.expectancy-a.expectancy)[0];
+ const profile=best?.riskProfiles?.[0];
+ $("btAdvanced").innerHTML+="<div class='trade'><b>Best research configuration</b> · "+(best?best.duration+" ticks · delay "+best.entryDelay+" · validity "+best.signalValidity+" · "+fmt(best.expectancy)+" expected units/trade. Research only; not an execution approval.":"None met the minimum sample and positive expectancy requirements.")+"</div>";
+ if(best&&profile)$("btAdvanced").innerHTML+="<div class='trade'><b>Risk sensitivity leader for this configuration</b> · daily loss stop "+fmt(profile.dailyLossLimit)+" · max "+profile.maxTradesPerHour+" trades/hour · "+profile.trades+" accepted · net "+fmt(profile.net)+" · max drawdown "+fmt(profile.maxDrawdown)+". This is a historical simulation, not an automatic change to your account settings.</div>";
+ $("btTrades").textContent=best?String(best.trades):"—";$("btWin").textContent=best?(100*best.winRate).toFixed(1)+"%":"—";$("btNet").textContent=best?fmt(best.net):"Uncalibrated";$("btExp").textContent=best?fmt(best.expectancy):"Uncalibrated";$("btPF").textContent=best?(Number.isFinite(best.profitFactor)?best.profitFactor.toFixed(2):"∞"):"—";$("btDD").textContent=best&&profile?fmt(profile.maxDrawdown):"—";$("btQuotes").textContent=samples.length+" live quotes · strict time/stake matching";$("btCoverage").textContent=best?best.trades+" matched-quote trades":"0 matched-quote trades";$("btOosNet").textContent=best?fmt(best.net):"Uncalibrated";$("btOosWin").textContent=best?(100*best.winRate).toFixed(1)+"%":"—";$("btCI").textContent=best?((100*wilsonLower(best.wins,best.trades)).toFixed(1)+"% Wilson lower"):"—";
+ $("btStatus").textContent="Completed "+variants.length+" entry/expiry/validity experiments for "+marketName(symbol)+". Payouts were used only where a live quote matched the historical entry within 30 seconds at the same stake. Unmatched opportunities were skipped. No configuration is automatically authorised for trading.";
+ logActivity("SUCCESS","Completed "+variants.length+" regime/reversal, entry-delay, validity, expiry, payout and risk experiments for "+marketName(symbol)+".");
 }
 init().catch(showError);
