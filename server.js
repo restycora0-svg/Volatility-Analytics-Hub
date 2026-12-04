@@ -503,6 +503,7 @@ app.post("/api/gateway/execute",requireAuth,async(req,res)=>{
     const proposal=await gatewayRequest(gateway,{proposal:1,amount:stake,basis:"stake",contract_type:direction,currency:String(gateway.currency||"USD"),duration,duration_unit:durationUnit,underlying_symbol:symbol});
     const p=proposal.proposal;
     if(!p?.id||!(Number(p.ask_price)>0)) throw new Error("Deriv did not return a valid proposal.");
+    if(!gateway.autoEnabled) throw new Error("Emergency stop received before purchase. Order cancelled.");
     buyAttempted=true;
     const buy=await gatewayRequest(gateway,{buy:p.id,price:Number(p.ask_price)});
     const contractId=String(buy.buy?.contract_id||"");
