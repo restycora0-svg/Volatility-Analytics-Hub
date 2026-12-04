@@ -1,6 +1,6 @@
 # Volatility Analytics Hub — starter build
 
-An iPhone-first, demo-only Deriv Options application. This is a starter implementation, not a validated profitable trading system.
+An iPhone-first Deriv Options workspace with Analysis, Backtest and Execution tabs. This remains an experimental trading prototype, not a validated profitable trading system.
 
 ## Repository layout
 
@@ -74,7 +74,7 @@ Replace the placeholders in your local `.env` file. Never commit `.env`.
 
 ## 4. Prototype limits and engineering work still required
 
-This initial version establishes the OAuth and demo connection path, market stream, simple 1-minute candle aggregation, a preliminary hybrid heuristic and guarded proposal/buy flow.
+This version establishes OAuth, account-type-verified demo/real WebSocket connection paths, market streaming, 1-minute candle aggregation, a preliminary hybrid heuristic, a directional historical backtest proxy and a guarded proposal/buy flow.
 
 Before relying on automated execution, the following must be completed and tested:
 - Verify the exact Options account-list response schema against the live account.
