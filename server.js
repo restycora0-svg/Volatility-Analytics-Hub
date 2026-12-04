@@ -419,6 +419,16 @@ async function reconcileGatewayPortfolio(gateway,contracts){
     gateway.reconciled=true;
     gateway.openContracts=live.map(x=>({contractId:String(x.contract_id),symbol:x.underlying||"",buyPrice:Number(x.buy_price||0)}));
     for(const c of live) gatewayRequest(gateway,{proposal_open_contract:1,contract_id:Number(c.contract_id),subscribe:1}).catch(()=>{});
+    // Query tracked contracts absent from the active portfolio. Settle only when Deriv confirms closure.
+    for(const row of existing.rows){
+      if(!row.contract_id || liveIds.has(String(row.contract_id))) continue;
+      try{
+        const status=await gatewayRequest(gateway,{proposal_open_contract:1,contract_id:Number(row.contract_id),subscribe:1});
+        if(status.proposal_open_contract) await settleGatewayContract(gateway,status.proposal_open_contract);
+      }catch{
+        // Keep unresolved reservations locked. Never infer a settlement from absence in portfolio.
+      }
+    }
   }catch(e){await client.query("ROLLBACK").catch(()=>{});throw e;}
   finally{client.release();}
 }
@@ -524,7 +534,7 @@ app.get("/api/gateway/status",requireAuth,async(req,res)=>{
 
 app.post("/api/accounts/:accountId/otp",requireAuth,(_req,res)=>res.status(410).json({error:"Authenticated trading URLs are server-only. Use the server execution gateway."}));
 
-app.post("/auth/logout", (req, res) => req.session.destroy(() => res.json({ ok: true })));
+app.post("/auth/logout", (req, res) => {const gateway=gateways.get(req.sessionID);if(gateway?.ws)gateway.ws.close();gateways.delete(req.sessionID);req.session.destroy(() => res.json({ ok: true }));});
 app.get("*", (_req, res) => res.sendFile(process.cwd() + "/public/index.html"));
 if (pool) {
   ensureRiskSchema().then(() => {
