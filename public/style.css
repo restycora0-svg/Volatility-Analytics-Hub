@@ -11,3 +11,5 @@ label{display:block;color:var(--muted);font-size:12px;margin:12px 0}label select
 @media(min-width:600px){.stats{grid-template-columns:repeat(4,1fr)}}
 
 .tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:14px 0}.tab{margin:0;background:#17263c;color:var(--muted);border:1px solid var(--line);padding:12px}.tab.active{background:var(--blue);color:#061326}.tabPanel.hidden{display:none}.tabPanel>.panel{margin-bottom:12px}#btStatus{font-size:12px;line-height:1.5;margin:12px 0}
+
+.activity-panel{margin-top:14px}.activity-entries{max-height:360px;overflow:auto}.activity-row{display:grid;grid-template-columns:116px 66px 1fr;gap:8px;align-items:start;padding:9px 0;border-bottom:1px solid var(--line);font-size:11px;line-height:1.45}.activity-row time{color:var(--muted)}.level{font-size:9px;letter-spacing:.5px}.level.success{color:var(--green)}.level.warning{color:#ffd27a}.level.error{color:#ff8293}.level.info{color:#8dbaff}
