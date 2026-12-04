@@ -74,14 +74,14 @@ Replace the placeholders in your local `.env` file. Never commit `.env`.
 
 ## 4. Prototype limits and engineering work still required
 
-This version establishes OAuth, account-type-verified demo/real WebSocket connection paths, market streaming, 1-minute candle aggregation, a preliminary hybrid heuristic, a directional historical backtest proxy and a guarded proposal/buy flow.
+This version establishes OAuth, account-type-verified demo/real WebSocket connection paths, market streaming, historical tick replay, payout-ratio calibration from captured Deriv proposals, device-local paper-trade records, a preliminary hybrid heuristic and a guarded proposal/buy flow.
 
 Before relying on automated execution, the following must be completed and tested:
 - Verify the exact Options account-list response schema against the live account.
 - Verify contract availability with `contracts_for` per selected symbol; the prototype currently relies on proposal rejection to report unsupported contracts.
 - Add robust historical candle parsing and verify the history bootstrap.
-- Add a rolling out-of-sample backtest, payout-aware expectancy, calibration and drawdown analysis.
-- Add persistent trade-journal storage, reconnect handling, request correlation and subscription cleanup.
+- The current backtest uses historical ticks for entry/expiry replay and a median payout-to-stake ratio from actual proposal quotes captured by the app. Results are modelled estimates, not exact historical contract payouts. Exact historical replay requires timestamp-matched historical proposal quotes, which this app does not currently have.\n- Quote snapshots and paper-trade records are stored in browser IndexedDB on the device; clearing browser data removes this research history.\n- Add a rolling out-of-sample backtest, walk-forward validation, confidence intervals, strategy parameter stability checks and independent payout calibration.
+- Add server-side durable trade-journal storage, reconnect handling, request correlation and subscription cleanup.
 - Add production session storage, CSRF protections for app routes, rate limiting and audit logs.
 - Reconcile open positions on reconnect and enforce daily loss limits from account-level closed P/L.
 - Add automated tests for every risk guard and verify minimum stake, contract types and duration rules returned by Deriv.
