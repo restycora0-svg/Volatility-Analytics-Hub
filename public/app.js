@@ -117,8 +117,8 @@ async function runTickReplay(){
    const won=o.direction===model.direction,ratio=ratios[model.direction],pnl=ratio===null?null:(won?stake*(ratio-1):-stake);
    const trade={key:o.key,direction:model.direction,won,index:o.i,time:o.time,fold:fold+1,ratio,pnl};
    foldTrades.push(trade);allTrades.push(trade);
-   if(!patternTotals.has(o.key))patternTotals.set(o.key,{key:o.key,direction:model.direction,trainSamples:0,trainWins:0,folds:new Set(),trades:0,wins:0,net:0,calibrated:0});
-   const total=patternTotals.get(o.key);total.direction=model.direction;total.folds.add(fold+1);total.trades++;if(won)total.wins++;if(pnl!==null){total.net+=pnl;total.calibrated++;}
+   const patternId=o.key+"|"+model.direction;if(!patternTotals.has(patternId))patternTotals.set(patternId,{key:o.key,direction:model.direction,folds:new Set(),trades:0,wins:0,net:0,calibrated:0});
+   const total=patternTotals.get(patternId);total.folds.add(fold+1);total.trades++;if(won)total.wins++;if(pnl!==null){total.net+=pnl;total.calibrated++;}
   }
   const wins=foldTrades.filter(t=>t.won).length,calibrated=foldTrades.filter(t=>t.pnl!==null),net=calibrated.reduce((a,t)=>a+t.pnl,0),grossWin=calibrated.reduce((a,t)=>a+Math.max(0,t.pnl),0),grossLoss=calibrated.reduce((a,t)=>a+Math.max(0,-t.pnl),0);
   folds.push({fold:fold+1,trainingObservations:training.length,testObservations:testing.length,trades:foldTrades.length,wins,winRate:foldTrades.length?wins/foldTrades.length:0,net,calibrated:calibrated.length,profitFactor:grossLoss?grossWin/grossLoss:(grossWin?Infinity:0)});
