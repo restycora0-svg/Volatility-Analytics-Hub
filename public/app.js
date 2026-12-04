@@ -83,10 +83,10 @@ function wilsonLower(w,n){
  if(!n)return 0;const z=1.96,p=w/n,d=1+z*z/n;
  return (p+z*z/(2*n)-z*Math.sqrt((p*(1-p)+z*z/(4*n))/n))/d;
 }
-async function runTickReplay(){
+async function runTickReplayForDuration(durationOverride){
  const ticks=state.backtestTicks;
  if(ticks.length<500){$("btStatus").textContent="At least 500 valid ticks are required for pattern discovery. Deriv returned "+ticks.length+".";logActivity("WARNING","Pattern learning stopped: fewer than 500 ticks.");return;}
- const duration=+$("btDuration").value||5,stake=+$("btStake").value||1,symbol=$("btSymbol").value||state.symbol;
+ const duration=durationOverride||+$("btDuration").value||5,stake=+$("btStake").value||1,symbol=$("btSymbol").value||state.symbol;
  if(!Number.isFinite(stake)||stake<=0)throw Error("Enter a valid positive research stake.");
  $("btStatus").textContent="Building chronological walk-forward tests…";
  const samples=(state.quoteSamples.length?state.quoteSamples:await dbAll("quotes")).filter(x=>x.symbol===symbol&&x.duration===duration&&x.stake>0&&x.payout>x.stake);
@@ -169,4 +169,20 @@ async function runTickReplay(){
  logActivity("SUCCESS","Walk-forward research complete for "+symbol+" / "+duration+" ticks: "+folds.length+" folds, "+total+" trades, "+qualified.length+" qualified patterns, model promotion "+(promoted?"candidate":"not approved")+".");
 }
 
+async function runTickReplay(){
+ const durations=[5,10,15],symbol=$("btSymbol").value||state.symbol,results=[];
+ $("btStatus").textContent="Comparing 5-, 10- and 15-tick expiry models independently…";
+ for(const d of durations){
+  logActivity("INFO","Starting independent expiry experiment: "+marketName(symbol)+" / "+d+" ticks.");
+  await runTickReplayForDuration(d);
+  const record=await new Promise((resolve,reject)=>{const q=researchDB.transaction("models").objectStore("models").get(symbol+"|"+d);q.onsuccess=()=>resolve(q.result);q.onerror=()=>reject(q.error);});
+  if(record)results.push({duration:d,trades:record.validationTrades||0,wins:record.validationWins||0,winRate:record.validationTrades?record.validationWins/record.validationTrades:0,expectancy:record.netExpectancy,profitFactor:record.profitFactor,qualified:(record.qualifiedPatterns||[]).length,calibrated:record.quoteSamples?.CALL>=10&&record.quoteSamples?.PUT>=10});
+ }
+ const rows=results.map(r=>"<div class='trade'><b>"+r.duration+" ticks</b> · "+r.trades+" trades · "+(100*r.winRate).toFixed(1)+"% wins · "+(r.expectancy===null||r.expectancy===undefined?"expectancy uncalibrated":"expectancy "+Number(r.expectancy).toFixed(3))+" · PF "+(r.profitFactor===null||r.profitFactor===undefined?"—":Number(r.profitFactor).toFixed(2))+" · "+r.qualified+" qualified patterns · "+(r.calibrated?"quote-calibrated":"payout uncalibrated")+"</div>").join("");
+ $("btJournal").innerHTML+="<div class='trade'><b>Expiry comparison · same index and history</b></div>"+(rows||"<div class='trade'>No expiry results were saved.</div>");
+ const eligible=results.filter(r=>r.calibrated&&r.expectancy!==null&&r.expectancy>0&&r.trades>=100).sort((a,b)=>b.expectancy-a.expectancy);
+ $("btJournal").innerHTML+="<div class='trade'><b>Expiry research conclusion</b> · "+(eligible.length?eligible[0].duration+" ticks currently has the highest calibrated positive expectancy. This is a research leader only, not an execution approval.":"No expiry duration has enough calibrated evidence with positive expectancy. Avoid trading until evidence improves.")+"</div>";
+ $("btStatus").textContent="Completed independent expiry comparison for "+marketName(symbol)+": 5, 10 and 15 ticks. Review each duration's calibration and out-of-sample results below.";
+ logActivity("SUCCESS","Completed 5/10/15 tick expiry comparison for "+marketName(symbol)+". No duration is automatically approved for live trading.");
+}
 init().catch(showError);
