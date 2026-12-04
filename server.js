@@ -336,6 +336,7 @@ app.post("/api/accounts/:accountId/otp", requireAuth, async (req, res) => {
   const confirmReal = req.body?.confirmReal === true;
   if (!accountId || !["demo", "real"].includes(requestedType)) return res.status(400).json({ error: "A valid account ID and account type are required." });
   if (requestedType === "real" && !confirmReal) return res.status(403).json({ error: "Real-account connection requires explicit confirmation." });
+  if (requestedType === "real") return res.status(423).json({ error: "Real-account WebSocket access is temporarily locked until the server-controlled execution gateway and contract recovery are deployed. Your OAuth account remains connected." });
   if (requestedType === "real" && !pool) return res.status(503).json({ error: "Real-account execution is disabled until persistent database storage is configured." });
   try {
     const list = await fetch("https://api.derivws.com/trading/v1/options/accounts", { headers: { Authorization: `Bearer ${req.session.derivToken}` } });
