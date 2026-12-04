@@ -10,9 +10,10 @@ function loadActivity(){try{const a=JSON.parse(localStorage.getItem(ACTIVITY_KEY
 $("clearActivity").onclick=()=>{activityEntries=[];try{localStorage.removeItem(ACTIVITY_KEY);}catch{}renderActivity();logActivity("INFO","Activity log cleared. Trade journals and research data were not changed.");};
 const DB_NAME="vah-research-v1";
 let researchDB;
-function openResearchDB(){return new Promise((resolve,reject)=>{const q=indexedDB.open(DB_NAME,1);q.onupgradeneeded=()=>{const db=q.result;if(!db.objectStoreNames.contains("quotes"))db.createObjectStore("quotes",{keyPath:"id",autoIncrement:true});if(!db.objectStoreNames.contains("paper"))db.createObjectStore("paper",{keyPath:"id",autoIncrement:true});};q.onsuccess=()=>{researchDB=q.result;resolve(researchDB);};q.onerror=()=>reject(q.error);});}
+function openResearchDB(){return new Promise((resolve,reject)=>{const q=indexedDB.open(DB_NAME,2);q.onupgradeneeded=()=>{const db=q.result;if(!db.objectStoreNames.contains("quotes"))db.createObjectStore("quotes",{keyPath:"id",autoIncrement:true});if(!db.objectStoreNames.contains("paper"))db.createObjectStore("paper",{keyPath:"id",autoIncrement:true});if(!db.objectStoreNames.contains("models"))db.createObjectStore("models",{keyPath:"id"});};q.onsuccess=()=>{researchDB=q.result;resolve(researchDB);};q.onerror=()=>reject(q.error);});}
 function dbAdd(store,value){return new Promise((resolve,reject)=>{const tx=researchDB.transaction(store,"readwrite"),q=tx.objectStore(store).add(value);q.onsuccess=()=>resolve(q.result);q.onerror=()=>reject(q.error);});}
 function dbAll(store){return new Promise((resolve,reject)=>{const q=researchDB.transaction(store).objectStore(store).getAll();q.onsuccess=()=>resolve(q.result||[]);q.onerror=()=>reject(q.error);});}
+function dbPut(store,value){return new Promise((resolve,reject)=>{const tx=researchDB.transaction(store,"readwrite"),q=tx.objectStore(store).put(value);q.onsuccess=()=>resolve(q.result);q.onerror=()=>reject(q.error);});}
 async function refreshResearchCounts(){if(!researchDB)return;state.quoteSamples=await dbAll("quotes");const p=await dbAll("paper");$("quoteCount").textContent=state.quoteSamples.length;$("paperCount").textContent=p.length;$("paperJournal").innerHTML=p.slice(-20).reverse().map(x=>"<div class='trade'>"+x.symbol+" · "+x.direction+" · "+x.status+" · "+x.net.toFixed(2)+" "+x.currency+"</div>").join("")||"No paper trades recorded.";}
 function fmt(n){return Number.isFinite(Number(n))?Number(n).toFixed(2):"—";}
 function showError(e){const message=e?.message||String(e);$("marketStatus").textContent=message;const bt=$("btStatus");if(bt&&/histor|backtest|tick|quote/i.test(message))bt.textContent=message;}
@@ -59,21 +60,80 @@ function settlePaperPositions(q,t){for(const p of [...state.paperPositions]){if(
 $("paperCapture").onclick=()=>{if(!state.ws||state.ws.readyState!==WebSocket.OPEN){$("btStatus").textContent="Connect your Deriv account before starting paper quote capture.";return;}if(!state.symbol){$("btStatus").textContent="Select a Volatility Index first.";return;}state.paperCapture=!state.paperCapture;logActivity("INFO",state.paperCapture?"Paper quote capture started.":"Paper quote capture stopped.");$("paperStatus").textContent=state.paperCapture?"ON · waits for valid strategy signals":"OFF";$("paperCapture").textContent=state.paperCapture?"Stop paper quote capture":"Start paper quote capture";if(state.paperCapture)$("btStatus").textContent="Paper capture is active for "+marketName(state.symbol)+". It records quotes when a valid CALL or PUT signal appears; it does not place real orders.";};
 $("btSymbol").onchange=()=>{const chosen=$("btSymbol").value;if(chosen&&chosen!==state.symbol&&state.symbols.some(s=>(s.underlying_symbol||s.symbol)===chosen))selectSymbol(chosen);};
 $("runBacktest").onclick=async()=>{const button=$("runBacktest");if(state.backtestPending)return;if(!state.ws||state.ws.readyState!==WebSocket.OPEN){$("btStatus").textContent="Connect your Deriv account first. Historical replay uses the public market-data connection.";return;}const symbol=$("btSymbol").value||state.symbol;if(!symbol){$("btStatus").textContent="Select a Volatility Index first.";return;}const count=+$("btCount").value||10000;state.backtestRequestedCount=count;state.backtestStartEpoch=Math.floor(Date.now()/1000)-30*86400;state.backtestEndEpoch="latest";state.backtestTicks=[];state.backtestPending=true;button.disabled=true;button.textContent="Loading history…";$("btStatus").textContent="Requesting historical ticks in pages of up to 2,000 for "+marketName(symbol)+"…";logActivity("INFO","Backtest started: "+marketName(symbol)+", target "+count.toLocaleString()+" ticks, 30-day lookback, "+$("btDuration").value+"-tick duration.");$("btJournal").innerHTML="";armBacktestTimeout();try{requestBacktestPage("latest");}catch(e){clearTimeout(state.backtestTimer);state.backtestTimer=null;state.backtestPending=false;button.disabled=false;button.textContent="Run backtest";$("btStatus").textContent=e.message;}};
-async function runTickReplay(){
- const ticks=state.backtestTicks;if(ticks.length<200){$("btStatus").textContent="Deriv returned only "+ticks.length+" valid ticks. At least 200 are required. Try again or select another index.";logActivity("WARNING","Backtest stopped: only "+ticks.length+" valid ticks returned.");return;}
- const duration=+$("btDuration").value||5,stake=+$("btStake").value||1,symbol=$("btSymbol").value||state.symbol;if(!Number.isFinite(stake)||stake<=0)throw Error("Enter a valid positive backtest stake.");
- $("btStatus").textContent="Processing "+ticks.length.toLocaleString()+" ticks: building candles and evaluating strategy…";
- const samples=(state.quoteSamples.length?state.quoteSamples:await dbAll("quotes")).filter(x=>x.symbol===symbol&&x.duration===duration&&x.stake>0&&x.payout>x.stake),byDir={CALL:[],PUT:[]};samples.forEach(x=>byDir[x.direction]?.push(x.ratio));
- const median=a=>{if(!a.length)return null;const s=[...a].sort((x,y)=>x-y);return s[Math.floor(s.length/2)];};const ratios={CALL:median(byDir.CALL),PUT:median(byDir.PUT)},candles=[];let current=null;
- for(const tick of ticks){const minute=Math.floor(tick.t/60)*60;if(!current||current.epoch!==minute){current={epoch:minute,open:tick.q,high:tick.q,low:tick.q,close:tick.q};candles.push(current);}else{current.high=Math.max(current.high,tick.q);current.low=Math.min(current.low,tick.q);current.close=tick.q;}}
- if(candles.length<81){$("btStatus").textContent="Only "+candles.length+" one-minute candles could be built from "+ticks.length+" ticks. The strategy needs at least 80 candles plus future ticks. Increase the sample or choose a more active index.";logActivity("WARNING","Insufficient history: "+ticks.length+" ticks formed "+candles.length+" candles.");return;}
- $("btStatus").textContent="Evaluating strategy across "+candles.length+" one-minute candles…";
- let wins=0,losses=0,grossWin=0,grossLoss=0,net=0,peak=0,maxDD=0,calibrated=0,setups=0,unresolved=0,entryCursor=0;const trades=[];
- for(let i=80;i<candles.length-1;i++){const dir=setupAt(candles,i);if(!dir)continue;setups++;const targetTime=candles[i].epoch+60;while(entryCursor<ticks.length&&ticks[entryCursor].t<targetTime)entryCursor++;if(entryCursor+duration>=ticks.length){unresolved++;continue;}const entry=ticks[entryCursor].q,exit=ticks[entryCursor+duration].q;if(!Number.isFinite(entry)||!Number.isFinite(exit)||entry===exit){unresolved++;continue;}const won=dir==="CALL"?exit>entry:exit<entry,ratio=ratios[dir];let pnl=null;if(won)wins++;else losses++;if(ratio!==null){pnl=won?stake*(ratio-1):-stake;calibrated++;if(won)grossWin+=pnl;else grossLoss+=Math.abs(pnl);net+=pnl;peak=Math.max(peak,net);maxDD=Math.max(maxDD,peak-net);}trades.push({dir,won,pnl,time:candles[i].epoch});}
- const total=wins+losses,pf=grossLoss?grossWin/grossLoss:grossWin?Infinity:0;$("btTrades").textContent=String(total);$("btWin").textContent=total?(100*wins/total).toFixed(1)+"%":"—";$("btNet").textContent=calibrated?net.toFixed(2)+" "+(state.account?.currency||"units"):"Not calibrated";$("btDD").textContent=calibrated?maxDD.toFixed(2):"—";$("btPF").textContent=calibrated?(Number.isFinite(pf)?pf.toFixed(2):"∞"):"—";$("btExp").textContent=calibrated?(net/calibrated).toFixed(3):"—";$("btQuotes").textContent=samples.length+" quotes";$("btCoverage").textContent=setups?((calibrated/setups)*100).toFixed(1)+"%":"0%";
- const split=Math.floor(trades.length*.7),oos=trades.slice(split),oosNet=oos.filter(x=>x.pnl!==null).reduce((a,x)=>a+x.pnl,0),oosCal=oos.filter(x=>x.pnl!==null).length,oosWins=oos.filter(x=>x.won).length,oosN=oos.length,p=oosN?oosWins/oosN:0,z=1.96,den=oosN?1+z*z/oosN:1,center=oosN?(p+z*z/(2*oosN))/den:0,margin=oosN?z*Math.sqrt((p*(1-p)+z*z/(4*oosN))/oosN)/den:0;
- $("btOosNet").textContent=oosCal?oosNet.toFixed(2)+" "+(state.account?.currency||"units"):"Not calibrated";$("btOosWin").textContent=oosN?(100*p).toFixed(1)+"% ("+oosN+")":"—";$("btCI").textContent=oosN?((100*(center-margin)).toFixed(1)+"–"+(100*(center+margin)).toFixed(1)+"%"):"—";
- $("btJournal").innerHTML=trades.slice().reverse().slice(0,50).map(r=>"<div class='trade'><b>"+r.dir+"</b> · "+(r.won?"WIN":"LOSS")+" · "+(r.pnl===null?"P/L not calibrated":r.pnl.toFixed(2)+" "+(state.account?.currency||"units"))+" · "+new Date(r.time*1000).toLocaleString()+"</div>").join("")||"No strategy signals found in this historical sample.";
- let msg="Replay finished: "+ticks.length+" ticks, "+candles.length+" one-minute candles, "+setups+" signals, "+total+" outcomes ("+wins+" wins / "+losses+" losses), "+unresolved+" unresolved signals. ";msg+=calibrated?calibrated+" outcomes have captured payout quotes; P/L is modelled only for calibrated trades.":"No matching proposal quotes were captured for this market and duration. Outcomes and win rate are shown; P/L, profit factor and drawdown are unavailable.";$("btStatus").textContent=msg;logActivity("SUCCESS","Backtest finished: "+setups+" signals, "+total+" outcomes, "+calibrated+" payout-calibrated trades, "+candles.length+" candles.");
+function patternFeatures(ticks,i){
+ const p=ticks.map(x=>x.q),scale=(i)=>{
+  let sum=0,n=0;for(let j=i-20;j<i;j++){sum+=Math.abs(p[j]-p[j-1]);n++;}
+  return n?sum/n:0;
+ };
+ const unit=scale(i)||Number.EPSILON;
+ const mom3=(p[i]-p[i-3])/(unit*3),mom10=(p[i]-p[i-10])/(unit*10);
+ const m3=mom3>0.35?"U":mom3< -0.35?"D":"F";
+ const m10=mom10>0.2?"U":mom10< -0.2?"D":"F";
+ let short=0,long=0,up=0,down=0;
+ for(let j=i-5;j<i;j++)short+=Math.abs(p[j]-p[j-1]);
+ for(let j=i-20;j<i;j++){long+=Math.abs(p[j]-p[j-1]);if(p[j]>p[j-1])up++;else if(p[j]<p[j-1])down++;}
+ const ratio=long?((short/5)/(long/20)):1;
+ const vol=ratio>1.35?"H":ratio<0.75?"L":"N";
+ const flow=up-down>2?"U":down-up>2?"D":"B";
+ const window=p.slice(i-20,i),lo=Math.min(...window),hi=Math.max(...window),pos=hi===lo?0.5:(p[i]-lo)/(hi-lo);
+ const location=pos<0.33?"L":pos>0.67?"H":"M";
+ return [m3,m10,vol,flow,location].join("|");
 }
+function wilsonLower(w,n){
+ if(!n)return 0;const z=1.96,p=w/n,d=1+z*z/n;
+ return (p+z*z/(2*n)-z*Math.sqrt((p*(1-p)+z*z/(4*n))/n))/d;
+}
+async function runTickReplay(){
+ const ticks=state.backtestTicks;if(ticks.length<500){$("btStatus").textContent="At least 500 valid ticks are required for pattern discovery. Deriv returned "+ticks.length+".";logActivity("WARNING","Pattern learning stopped: fewer than 500 ticks.");return;}
+ const duration=+$("btDuration").value||5,stake=+$("btStake").value||1,symbol=$("btSymbol").value||state.symbol;
+ if(!Number.isFinite(stake)||stake<=0)throw Error("Enter a valid positive research stake.");
+ $("btStatus").textContent="Learning market patterns from "+ticks.length.toLocaleString()+" ticks…";
+ const samples=(state.quoteSamples.length?state.quoteSamples:await dbAll("quotes")).filter(x=>x.symbol===symbol&&x.duration===duration&&x.stake>0&&x.payout>x.stake),byDir={CALL:[],PUT:[]};
+ samples.forEach(x=>byDir[x.direction]?.push(x.ratio));
+ const median=a=>{if(!a.length)return null;const z=[...a].sort((x,y)=>x-y);return z[Math.floor(z.length/2)];};
+ const ratios={CALL:median(byDir.CALL),PUT:median(byDir.PUT)};
+ const candles=[];let current=null;
+ for(const tick of ticks){const minute=Math.floor(tick.t/60)*60;if(!current||current.epoch!==minute){current={epoch:minute,open:tick.q,high:tick.q,low:tick.q,close:tick.q};candles.push(current);}else{current.high=Math.max(current.high,tick.q);current.low=Math.min(current.low,tick.q);current.close=tick.q;}}
+ const split=Math.floor(ticks.length*0.7),groups=new Map(),observations=[];
+ for(let i=21;i<ticks.length-duration-1;i++){
+  const key=patternFeatures(ticks,i),delta=ticks[i+duration].q-ticks[i].q;
+  if(!Number.isFinite(delta)||delta===0)continue;
+  const direction=delta>0?"CALL":"PUT";
+  const row={i,key,direction};observations.push(row);
+  if(i<split){if(!groups.has(key))groups.set(key,{CALL:0,PUT:0,total:0});const g=groups.get(key);g[direction]++;g.total++;}
+ }
+ const learned=new Map();
+ for(const [key,g] of groups){
+  const direction=g.CALL>=g.PUT?"CALL":"PUT",wins=g[direction],rate=wins/g.total;
+  if(g.total>=25&&rate>=0.55&&wilsonLower(wins,g.total)>0.40)learned.set(key,{key,direction,train:g.total,trainWins:wins,trainRate:rate,trainLower:wilsonLower(wins,g.total)});
+ }
+ const testStats=new Map();for(const [key,m] of learned)testStats.set(key,{...m,test:0,testWins:0});
+ const trades=[];let lastEntry=-Infinity,matched=0;
+ for(const o of observations){if(o.i<split)continue;const model=testStats.get(o.key);if(!model)continue;matched++;if(o.i<lastEntry+duration)continue;lastEntry=o.i;const won=o.direction===model.direction;model.test++;if(won)model.testWins++;trades.push({direction:model.direction,won,key:o.key,index:o.i,entryTime:ticks[o.i].t,ratio:ratios[model.direction]});}
+ const ranked=[...testStats.values()].filter(x=>x.test>0).map(x=>({...x,testRate:x.testWins/x.test,testLower:wilsonLower(x.testWins,x.test)})).sort((a,b)=>b.testLower-a.testLower||b.test-a.test);
+ const total=trades.length,wins=trades.filter(x=>x.won).length,losses=total-wins;
+ let calibrated=0,net=0,grossWin=0,grossLoss=0,peak=0,maxDD=0;
+ for(const t of trades){t.pnl=null;if(t.ratio!==null){t.pnl=t.won?stake*(t.ratio-1):-stake;calibrated++;net+=t.pnl;if(t.pnl>0)grossWin+=t.pnl;else grossLoss+=Math.abs(t.pnl);peak=Math.max(peak,net);maxDD=Math.max(maxDD,peak-net);}}
+ const validated=ranked.filter(x=>x.test>=8&&x.testRate>0.5).length;
+ $("btTrades").textContent=String(total);$("btWin").textContent=total?(100*wins/total).toFixed(1)+"%":"—";
+ $("btNet").textContent=calibrated?net.toFixed(2)+" "+(state.account?.currency||"units"):"Not calibrated";
+ $("btDD").textContent=calibrated?maxDD.toFixed(2):"—";
+ const pf=grossLoss?grossWin/grossLoss:grossWin?Infinity:0;
+ $("btPF").textContent=calibrated?(Number.isFinite(pf)?pf.toFixed(2):"∞"):"—";
+ $("btExp").textContent=calibrated?(net/calibrated).toFixed(3):"—";
+ $("btQuotes").textContent=samples.length+" quotes";$("btCoverage").textContent=observations.length?((trades.length/observations.filter(x=>x.i>=split).length)*100).toFixed(1)+"%":"0%";
+ const testTotal=observations.filter(x=>x.i>=split).length;
+ const testWin=total?(100*wins/total).toFixed(1)+"% ("+total+")":"—";
+ $("btOosNet").textContent=calibrated?net.toFixed(2)+" "+(state.account?.currency||"units"):"Not calibrated";
+ $("btOosWin").textContent=testWin;
+ $("btCI").textContent=total?((100*wilsonLower(wins,total)).toFixed(1)+"% lower bound"):"—";
+ const rows=ranked.slice(0,20).map(x=>"<div class='trade'><b>"+escapeHtml(x.direction)+"</b> · "+escapeHtml(x.key)+" · train "+x.trainWins+"/"+x.train+" ("+(100*x.trainRate).toFixed(1)+"%) · unseen "+x.testWins+"/"+x.test+" ("+(100*x.testRate).toFixed(1)+"%)</div>").join("");
+ $("btJournal").innerHTML=rows||"No repeatable pattern candidates met the minimum training evidence in this sample.";
+ const modelRecord={id:symbol+"|"+duration,symbol,duration,trainedAt:new Date().toISOString(),tickCount:ticks.length,splitIndex:split,patterns:ranked.map(x=>({key:x.key,direction:x.direction,trainingSamples:x.train,trainingWinRate:x.trainRate,validationSamples:x.test,validationWinRate:x.testRate,validationLower95:x.testLower})),validationTrades:total,validationWins:wins};
+ try{await dbPut("models",modelRecord); }catch(e){logActivity("WARNING","Could not persist learned model: "+e.message);}
+ const status=validated>0?"Discovered "+learned.size+" candidate patterns; "+validated+" showed positive unseen-sample results.":"Discovered "+learned.size+" candidate patterns, but none yet passed the minimum unseen-sample evidence.";
+ $("btStatus").textContent=status+" "+total+" non-overlapping validation trades, "+wins+" wins / "+losses+" losses across "+candles.length+" one-minute reference candles. Model key: "+symbol+" · "+duration+" ticks. Results are research, not proof of future profitability.";
+ logActivity("SUCCESS","Pattern discovery complete for "+symbol+" / "+duration+" ticks: "+learned.size+" candidates, "+validated+" positive validation patterns, "+total+" validation trades.");
+}
+
 init().catch(showError);
