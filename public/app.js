@@ -84,13 +84,13 @@ function wilsonLower(w,n){
 async function runTickReplayForDuration(duration,entryDelay,signalValidity,features,samples,stake,symbol){
  const ticks=state.backtestTicks,prices=ticks.map(x=>x.q);
  if(ticks.length<500)throw Error("At least 500 valid ticks are required for pattern discovery.");
+ const quoteBuckets={CALL:[],PUT:[]};
+ for(const q of samples){if(q.symbol!==symbol||q.duration!==duration||(state.account?.currency&&q.currency!==state.account.currency)||Math.abs(Number(q.stake)-stake)>0.02||!(q.payout>q.stake))continue;if(quoteBuckets[q.direction])quoteBuckets[q.direction].push(q);}
+ for(const direction of ["CALL","PUT"])quoteBuckets[direction].sort((a,b)=>Number(a.quoteEpoch??a.epoch)-Number(b.quoteEpoch??b.epoch));
  const quoteFor=(direction,entryTime)=>{
-  let best=null,bestGap=31;
-  for(const q of samples){
-   if(q.symbol!==symbol||q.duration!==duration||q.direction!==direction||(state.account?.currency&&q.currency!==state.account.currency)||Math.abs(Number(q.stake)-stake)>0.02||!(q.payout>q.stake))continue;
-   const gap=Math.abs(Number(q.quoteEpoch??q.epoch)-Number(entryTime));
-   if(gap<bestGap){best=q;bestGap=gap;}
-  }
+  const arr=quoteBuckets[direction]||[];if(!arr.length)return null;
+  let lo=0,hi=arr.length;while(lo<hi){const mid=(lo+hi)>>1;if(Number(arr[mid].quoteEpoch??arr[mid].epoch)<entryTime)lo=mid+1;else hi=mid;}
+  let best=null,bestGap=31;for(const idx of [lo-1,lo]){const q=arr[idx];if(!q)continue;const gap=Math.abs(Number(q.quoteEpoch??q.epoch)-Number(entryTime));if(gap<bestGap){best=q;bestGap=gap;}}
   return best?{...best,timeGap:bestGap}:null;
  };
  const observations=[];
