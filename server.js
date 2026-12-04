@@ -102,43 +102,38 @@ app.get("/api/accounts", requireAuth, async (req, res) => {
     const j = await r.json();
     if (!r.ok) return res.status(r.status).json({ error: j.errors?.[0]?.message || "Could not load accounts." });
     const raw = j.data?.accounts || j.data || [];
-    const accounts = (Array.isArray(raw) ? raw : []).map(a => ({
-      accountId: a.account_id || a.id,
-      accountType: a.account_type || (a.is_virtual ? "demo" : "unknown"),
-      currency: a.currency,
-      balance: a.balance,
-      isVirtual: a.is_virtual === true || a.account_type === "demo"
-    }));
-    // Never expose real accounts to this demo-only application.
-    res.json({ accounts: accounts.filter(a => a.isVirtual && a.accountId) });
+    const accounts = (Array.isArray(raw) ? raw : []).map(a => {
+      const accountType = String(a.account_type || (a.is_virtual === true ? "demo" : a.is_virtual === false ? "real" : "unknown")).toLowerCase();
+      return { accountId: a.account_id || a.id, accountType, currency: a.currency, balance: a.balance, isVirtual: accountType === "demo" };
+    }).filter(a => a.accountId && ["demo", "real"].includes(a.accountType));
+    res.json({ accounts });
   } catch {
     res.status(502).json({ error: "Deriv account service could not be reached." });
   }
 });
 
-app.post("/api/demo/otp", requireAuth, async (req, res) => {
-  const accountId = String(req.body?.accountId || "");
-  if (!accountId) return res.status(400).json({ error: "A demo account ID is required." });
+app.post("/api/accounts/:accountId/otp", requireAuth, async (req, res) => {
+  const accountId = String(req.params.accountId || "");
+  const requestedType = String(req.body?.accountType || "").toLowerCase();
+  const confirmReal = req.body?.confirmReal === true;
+  if (!accountId || !["demo", "real"].includes(requestedType)) return res.status(400).json({ error: "A valid account ID and account type are required." });
+  if (requestedType === "real" && !confirmReal) return res.status(403).json({ error: "Real-account connection requires explicit confirmation." });
   try {
-    const list = await fetch("https://api.derivws.com/trading/v1/options/accounts", {
-      headers: { Authorization: `Bearer ${req.session.derivToken}` }
-    });
+    const list = await fetch("https://api.derivws.com/trading/v1/options/accounts", { headers: { Authorization: `Bearer ${req.session.derivToken}` } });
     const lj = await list.json();
     if (!list.ok) return res.status(list.status).json({ error: "Could not verify account type." });
     const raw = lj.data?.accounts || lj.data || [];
-    const match = (Array.isArray(raw) ? raw : []).find(a => (a.account_id || a.id) === accountId);
-    const isDemo = match && (match.is_virtual === true || match.account_type === "demo");
-    if (!isDemo) return res.status(403).json({ error: "Safety block: this application only connects to verified demo Options accounts." });
-
-    const r = await fetch(`https://api.derivws.com/trading/v1/options/accounts/${encodeURIComponent(accountId)}/otp`, {
-      method: "POST", headers: { Authorization: `Bearer ${req.session.derivToken}` }
-    });
+    const match = (Array.isArray(raw) ? raw : []).find(a => String(a.account_id || a.id) === accountId);
+    const actualType = String(match?.account_type || (match?.is_virtual === true ? "demo" : match?.is_virtual === false ? "real" : "unknown")).toLowerCase();
+    if (!match || actualType !== requestedType) return res.status(403).json({ error: "Safety block: selected account type could not be verified." });
+    const r = await fetch(`https://api.derivws.com/trading/v1/options/accounts/${encodeURIComponent(accountId)}/otp`, { method: "POST", headers: { Authorization: `Bearer ${req.session.derivToken}` } });
     const j = await r.json();
-    if (!r.ok || !j.data?.url) return res.status(r.status || 502).json({ error: j.errors?.[0]?.message || "Could not create demo WebSocket session." });
-    if (!j.data.url.includes("/ws/demo")) return res.status(403).json({ error: "Safety block: Deriv did not return a demo endpoint." });
-    res.json({ url: j.data.url });
+    if (!r.ok || !j.data?.url) return res.status(r.status || 502).json({ error: j.errors?.[0]?.message || "Could not create account WebSocket session." });
+    const expectedPath = requestedType === "real" ? "/ws/real" : "/ws/demo";
+    if (!j.data.url.includes(expectedPath)) return res.status(403).json({ error: "Safety block: Deriv returned an unexpected account endpoint." });
+    res.json({ url: j.data.url, accountType: actualType });
   } catch {
-    res.status(502).json({ error: "Could not obtain a demo WebSocket session." });
+    res.status(502).json({ error: "Could not obtain an authenticated WebSocket session." });
   }
 });
 
