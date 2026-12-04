@@ -184,11 +184,10 @@ app.post("/api/execution-settings/:accountId", requireAuth, async (req,res) => {
     const accountType=String(account?.account_type||(account?.is_virtual===true?"demo":account?.is_virtual===false?"real":"unknown")).toLowerCase();
     if(!account || !["demo","real"].includes(accountType)) return res.status(403).json({error:"Account ownership could not be verified."});
     if(accountType!=="real" && realMoneyEnabled) return res.status(400).json({error:"Real-money mode can only be enabled on a verified real account."});
-    if(accountType==="real" && realMoneyEnabled) return res.status(423).json({error:"Real-money switch is recorded only after the server execution gateway is active. Real orders remain locked during gateway implementation."});
     await pool.query(`INSERT INTO execution_settings(session_id,account_id,fixed_stake,max_open_trades,real_money_enabled,updated_at)
-      VALUES($1,$2,$3,$4,FALSE,NOW())
-      ON CONFLICT(session_id,account_id) DO UPDATE SET fixed_stake=EXCLUDED.fixed_stake,max_open_trades=EXCLUDED.max_open_trades,real_money_enabled=FALSE,updated_at=NOW()`,
-      [req.sessionID,accountId,fixedStake,maxOpenTrades]);
+      VALUES($1,$2,$3,$4,$5,NOW())
+      ON CONFLICT(session_id,account_id) DO UPDATE SET fixed_stake=EXCLUDED.fixed_stake,max_open_trades=EXCLUDED.max_open_trades,real_money_enabled=EXCLUDED.real_money_enabled,updated_at=NOW()`,
+      [req.sessionID,accountId,fixedStake,maxOpenTrades,realMoneyEnabled]);
     res.json({saved:true,fixedStake,maxOpenTrades,realMoneyEnabled:false});
   } catch(e) { res.status(502).json({error:e.message||"Could not save execution settings."}); }
 });
@@ -216,6 +215,13 @@ app.post("/api/risk/reserve", requireAuth, async (req, res) => {
   const direction=String(req.body?.direction||"").toUpperCase();
   if (!accountId || !symbol || !["CALL","PUT"].includes(direction) || !Number.isFinite(stake) || stake<=0 || stake>10)
     return res.status(400).json({error:"Invalid risk reservation. Stake must be above zero and no more than 10 account units."});
+  const accountResponse=await fetch("https://api.derivws.com/trading/v1/options/accounts",{headers:{Authorization:`Bearer ${req.session.derivToken}`}});
+  const accountJson=await accountResponse.json();
+  const accountList=accountJson.data?.accounts||accountJson.data||[];
+  const verifiedAccount=(Array.isArray(accountList)?accountList:[]).find(x=>String(x.account_id||x.id)===accountId);
+  const verifiedType=String(verifiedAccount?.account_type||(verifiedAccount?.is_virtual===true?"demo":verifiedAccount?.is_virtual===false?"real":"unknown")).toLowerCase();
+  if(!verifiedAccount || !["demo","real"].includes(verifiedType)) return res.status(403).json({error:"Account ownership/type verification failed."});
+  if(verifiedType==="real") return res.status(423).json({error:"Real-money execution is locked until the server-side execution gateway, contract recovery and demo lifecycle tests are complete."});
   const client=await pool.connect();
   try {
     await client.query("BEGIN");
