@@ -401,10 +401,7 @@ async function reconcileGatewayPortfolio(gateway,contracts){
     const existing=await client.query("SELECT id,contract_id,status,trade_date FROM risk_reservations WHERE session_id=$1 AND account_id=$2 AND status IN ('reserved','open') ORDER BY created_at",[gateway.sessionId,gateway.accountId]);
     for(const row of existing.rows){
       if(row.contract_id && liveIds.has(String(row.contract_id))) continue;
-      if(row.status==="reserved" && !row.contract_id){
-        await client.query("UPDATE risk_reservations SET status='released' WHERE id=$1",[row.id]);
-      }
-      // A missing open contract is not assumed settled. Keep its reservation as a fail-closed lock.
+      // Unknown reservations are retained as fail-closed locks until Deriv confirms their outcome.
     }
     for(const contract of live){
       const id=String(contract.contract_id);
@@ -441,7 +438,7 @@ app.post("/api/gateway/connect",requireAuth,async(req,res)=>{
     const otpJson=await otpResponse.json();
     if(!otpResponse.ok||!otpJson.data?.url||!otpJson.data.url.includes("/ws/demo")) throw new Error(otpJson.errors?.[0]?.message||"Could not create demo gateway session.");
     const ws=new WebSocket(otpJson.data.url);
-    const gateway={sessionId:req.sessionID,accountId,accountType:"demo",currency:owned.account.currency||"USD",ws,pending:new Map(),connected:false,reconciled:false,openContracts:[],lastSettlements:[]};
+    const gateway={sessionId:req.sessionID,accountId,accountType:"demo",currency:owned.account.currency||"USD",ws,pending:new Map(),connected:false,reconciled:false,autoEnabled:false,openContracts:[],lastSettlements:[]};
     gateways.set(req.sessionID,gateway);attachGatewayEvents(gateway);
     await new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>reject(new Error("Deriv gateway connection timed out.")),12000);
@@ -455,6 +452,15 @@ app.post("/api/gateway/connect",requireAuth,async(req,res)=>{
     res.json({connected:true,accountType:"demo",balance:balance.balance?.balance,currency:balance.balance?.currency,openContracts:gateway.openContracts});
   }catch(e){gateways.delete(req.sessionID);res.status(502).json({error:e.message||"Could not establish secure server gateway."});}
 });
+app.post("/api/gateway/auto",requireAuth,async(req,res)=>{
+  const gateway=gateways.get(req.sessionID);
+  const accountId=String(req.body?.accountId||"");
+  const enabled=req.body?.enabled===true;
+  if(!gateway?.connected||!gateway.reconciled||gateway.accountId!==accountId) return res.status(409).json({error:"Reconciled server gateway is required."});
+  if(enabled && gateway.accountType!=="demo") return res.status(423).json({error:"Only demo auto-execution is enabled during validation."});
+  gateway.autoEnabled=enabled;
+  res.json({enabled});
+});
 app.post("/api/gateway/execute",requireAuth,async(req,res)=>{
   if(!pool) return res.status(503).json({error:"Persistent database unavailable."});
   const gateway=gateways.get(req.sessionID);
@@ -465,12 +471,13 @@ app.post("/api/gateway/execute",requireAuth,async(req,res)=>{
   const duration=Number(req.body?.duration);
   const durationUnit=String(req.body?.durationUnit||"t");
   if(!/^[A-Za-z0-9_-]{12,80}$/.test(clientOrderId)||!symbol||!["CALL","PUT"].includes(direction)||!Number.isInteger(duration)||duration<1||duration>60||!["t","s","m"].includes(durationUnit)) return res.status(400).json({error:"Invalid order intent."});
-  const client=await pool.connect();let reservationId=null;
+  const client=await pool.connect();let reservationId=null;let buyAttempted=false;
   try{
     await client.query("BEGIN");
     await client.query("INSERT INTO risk_daily(session_id,account_id,trade_date) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",[req.sessionID,gateway.accountId,utcDate()]);
     const cfg=await client.query("SELECT fixed_stake,max_open_trades FROM execution_settings WHERE session_id=$1 AND account_id=$2 FOR UPDATE",[req.sessionID,gateway.accountId]);
     const setting=cfg.rows[0]||{fixed_stake:1,max_open_trades:1};
+    if(!gateway.autoEnabled) throw new Error("Server auto-execution is OFF. Enable it from the execution console first.");
     const stake=Number(setting.fixed_stake);
     const daily=await client.query("SELECT realized_pnl,trade_count,open_count FROM risk_daily WHERE session_id=$1 AND account_id=$2 AND trade_date=$3 FOR UPDATE",[req.sessionID,gateway.accountId,utcDate()]);
     const d=daily.rows[0];
@@ -486,6 +493,7 @@ app.post("/api/gateway/execute",requireAuth,async(req,res)=>{
     const proposal=await gatewayRequest(gateway,{proposal:1,amount:stake,basis:"stake",contract_type:direction,currency:String(gateway.currency||"USD"),duration,duration_unit:durationUnit,underlying_symbol:symbol});
     const p=proposal.proposal;
     if(!p?.id||!(Number(p.ask_price)>0)) throw new Error("Deriv did not return a valid proposal.");
+    buyAttempted=true;
     const buy=await gatewayRequest(gateway,{buy:p.id,price:Number(p.ask_price)});
     const contractId=String(buy.buy?.contract_id||"");
     if(!contractId) throw new Error("Deriv buy response did not contain a contract ID.");
@@ -494,7 +502,7 @@ app.post("/api/gateway/execute",requireAuth,async(req,res)=>{
     gatewayRequest(gateway,{proposal_open_contract:1,contract_id:Number(contractId),subscribe:1}).catch(()=>{});
     res.json({accepted:true,contractId,stake:Number(buy.buy.buy_price||stake),payout:Number(buy.buy.payout||p.payout||0),direction,symbol});
   }catch(e){
-    if(reservationId){
+    if(reservationId && !buyAttempted){
       const c=await pool.connect();
       try{await c.query("BEGIN");const q=await c.query("UPDATE risk_reservations SET status='released' WHERE id=$1 AND session_id=$2 AND status='reserved' RETURNING account_id,trade_date",[reservationId,req.sessionID]);if(q.rowCount)await c.query("UPDATE risk_daily SET open_count=GREATEST(0,open_count-1),trade_count=GREATEST(0,trade_count-1) WHERE session_id=$1 AND account_id=$2 AND trade_date=$3",[req.sessionID,q.rows[0].account_id,q.rows[0].trade_date]);await c.query("COMMIT");}catch{await c.query("ROLLBACK").catch(()=>{});}finally{c.release();}
     }
