@@ -441,7 +441,7 @@ app.post("/api/gateway/connect",requireAuth,async(req,res)=>{
     const otpJson=await otpResponse.json();
     if(!otpResponse.ok||!otpJson.data?.url||!otpJson.data.url.includes("/ws/demo")) throw new Error(otpJson.errors?.[0]?.message||"Could not create demo gateway session.");
     const ws=new WebSocket(otpJson.data.url);
-    const gateway={sessionId:req.sessionID,accountId,accountType:"demo",ws,pending:new Map(),connected:false,reconciled:false,openContracts:[],lastSettlements:[]};
+    const gateway={sessionId:req.sessionID,accountId,accountType:"demo",currency:owned.account.currency||"USD",ws,pending:new Map(),connected:false,reconciled:false,openContracts:[],lastSettlements:[]};
     gateways.set(req.sessionID,gateway);attachGatewayEvents(gateway);
     await new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>reject(new Error("Deriv gateway connection timed out.")),12000);
@@ -483,7 +483,7 @@ app.post("/api/gateway/execute",requireAuth,async(req,res)=>{
     await client.query("INSERT INTO risk_reservations(id,session_id,account_id,trade_date,symbol,direction,stake,status,client_order_id) VALUES($1,$2,$3,$4,$5,$6,$7,'reserved',$8)",[reservationId,req.sessionID,gateway.accountId,utcDate(),symbol,direction,stake,clientOrderId]);
     await client.query("UPDATE risk_daily SET trade_count=trade_count+1,open_count=open_count+1 WHERE session_id=$1 AND account_id=$2 AND trade_date=$3",[req.sessionID,gateway.accountId,utcDate()]);
     await client.query("COMMIT");
-    const proposal=await gatewayRequest(gateway,{proposal:1,amount:stake,basis:"stake",contract_type:direction,currency:String(req.body?.currency||"USD"),duration,duration_unit:durationUnit,underlying_symbol:symbol});
+    const proposal=await gatewayRequest(gateway,{proposal:1,amount:stake,basis:"stake",contract_type:direction,currency:String(gateway.currency||"USD"),duration,duration_unit:durationUnit,underlying_symbol:symbol});
     const p=proposal.proposal;
     if(!p?.id||!(Number(p.ask_price)>0)) throw new Error("Deriv did not return a valid proposal.");
     const buy=await gatewayRequest(gateway,{buy:p.id,price:Number(p.ask_price)});
@@ -509,36 +509,12 @@ app.get("/api/gateway/status",requireAuth,async(req,res)=>{
     const q=await pool.query("SELECT realized_pnl,trade_count,open_count FROM risk_daily WHERE session_id=$1 AND account_id=$2 AND trade_date=$3",[req.sessionID,accountId,utcDate()]);
     const row=q.rows[0]||{realized_pnl:0,trade_count:0,open_count:0};
     const contracts=await pool.query("SELECT contract_id,symbol,direction,stake,status FROM risk_reservations WHERE session_id=$1 AND account_id=$2 AND status IN ('reserved','open') ORDER BY created_at DESC",[req.sessionID,accountId]);
-    res.json({connected:Boolean(gateway?.connected&&gateway.reconciled&&gateway.accountId===accountId),openCount:Number(row.open_count),tradeCount:Number(row.trade_count),realizedPnl:Number(row.realized_pnl),maxOpenTrades:undefined,contracts:contracts.rows,lastSettlements:gateway?.lastSettlements||[]});
+    const recentSettlements=await pool.query("SELECT contract_id,pnl,status,settled_at FROM risk_reservations WHERE session_id=$1 AND account_id=$2 AND status='settled' ORDER BY settled_at DESC LIMIT 30",[req.sessionID,accountId]);
+    res.json({connected:Boolean(gateway?.connected&&gateway.reconciled&&gateway.accountId===accountId),openCount:Number(row.open_count),tradeCount:Number(row.trade_count),realizedPnl:Number(row.realized_pnl),contracts:contracts.rows,recentSettlements:recentSettlements.rows});
   }catch{res.status(500).json({error:"Could not load gateway status."});}
 });
 
-app.post("/api/accounts/:accountId/otp", requireAuth, async (req, res) => {
-  const accountId = String(req.params.accountId || "");
-  const requestedType = String(req.body?.accountType || "").toLowerCase();
-  const confirmReal = req.body?.confirmReal === true;
-  if (!accountId || !["demo", "real"].includes(requestedType)) return res.status(400).json({ error: "A valid account ID and account type are required." });
-  if (requestedType === "real" && !confirmReal) return res.status(403).json({ error: "Real-account connection requires explicit confirmation." });
-  if (requestedType === "real") return res.status(423).json({ error: "Real-account WebSocket access is temporarily locked until the server-controlled execution gateway and contract recovery are deployed. Your OAuth account remains connected." });
-  if (requestedType === "real" && !pool) return res.status(503).json({ error: "Real-account execution is disabled until persistent database storage is configured." });
-  try {
-    const list = await fetch("https://api.derivws.com/trading/v1/options/accounts", { headers: { Authorization: `Bearer ${req.session.derivToken}` } });
-    const lj = await list.json();
-    if (!list.ok) return res.status(list.status).json({ error: "Could not verify account type." });
-    const raw = lj.data?.accounts || lj.data || [];
-    const match = (Array.isArray(raw) ? raw : []).find(a => String(a.account_id || a.id) === accountId);
-    const actualType = String(match?.account_type || (match?.is_virtual === true ? "demo" : match?.is_virtual === false ? "real" : "unknown")).toLowerCase();
-    if (!match || actualType !== requestedType) return res.status(403).json({ error: "Safety block: selected account type could not be verified." });
-    const r = await fetch(`https://api.derivws.com/trading/v1/options/accounts/${encodeURIComponent(accountId)}/otp`, { method: "POST", headers: { Authorization: `Bearer ${req.session.derivToken}` } });
-    const j = await r.json();
-    if (!r.ok || !j.data?.url) return res.status(r.status || 502).json({ error: j.errors?.[0]?.message || "Could not create account WebSocket session." });
-    const expectedPath = requestedType === "real" ? "/ws/real" : "/ws/demo";
-    if (!j.data.url.includes(expectedPath)) return res.status(403).json({ error: "Safety block: Deriv returned an unexpected account endpoint." });
-    res.json({ url: j.data.url, accountType: actualType });
-  } catch {
-    res.status(502).json({ error: "Could not obtain an authenticated WebSocket session." });
-  }
-});
+app.post("/api/accounts/:accountId/otp",requireAuth,(_req,res)=>res.status(410).json({error:"Authenticated trading URLs are server-only. Use the server execution gateway."}));
 
 app.post("/auth/logout", (req, res) => req.session.destroy(() => res.json({ ok: true })));
 app.get("*", (_req, res) => res.sendFile(process.cwd() + "/public/index.html"));
