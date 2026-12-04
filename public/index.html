@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b1220"><title>Volatility Analytics Hub</title>
+  <link rel="manifest" href="/manifest.webmanifest"><link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header><div><div class="eyebrow">VOLATILITY OPTIONS</div><h1>VOLATILITY <span>HUB</span></h1></div><div class="pill">DEMO ONLY</div></header>
+<main>
+  <section class="hero">
+    <div class="row between"><div><div class="muted">Connection</div><strong id="connection">Not connected</strong></div><div class="dot" id="dot"></div></div>
+    <button id="connect">Connect account with OAuth</button>
+    <p class="hint" id="authHint">OAuth client registration is required before connecting.</p>
+  </section>
+  <section class="stats">
+    <div class="tile"><small>Demo balance</small><strong id="balance">—</strong></div>
+    <div class="tile"><small>Today's P/L</small><strong id="pnl">—</strong></div>
+    <div class="tile"><small>Signals</small><strong id="signals">0</strong></div>
+    <div class="tile"><small>Open contracts</small><strong id="open">0</strong></div>
+  </section>
+  <section class="panel">
+    <div class="row between"><h2>Market watch</h2><button class="secondary compact" id="refresh">Refresh</button></div>
+    <div class="chips" id="markets"><span class="muted">Connect to load available Volatility Indices.</span></div>
+    <div class="marketline"><span id="selectedSymbol">No market selected</span><strong id="quote">—</strong></div>
+    <div class="muted" id="marketStatus">Waiting for market data</div>
+  </section>
+  <section class="panel">
+    <h2>Hybrid signal engine</h2>
+    <div class="checks">
+      <div><span>Trend & momentum</span><b id="trend">Waiting</b></div>
+      <div><span>Liquidity sweep</span><b id="liquidity">Waiting</b></div>
+      <div><span>Structure / displacement</span><b id="structure">Waiting</b></div>
+      <div><span>Statistical validation</span><b id="statsCheck">Collecting data</b></div>
+    </div>
+    <div class="signal" id="signal">NO TRADE — collecting market data</div>
+    <p class="hint">Signals are rule-based research outputs, not guaranteed probabilities. The engine requires sufficient data and aligned confirmations.</p>
+  </section>
+  <section class="panel">
+    <h2>Execution controls</h2>
+    <label>Contract type<select id="contract"><option value="CALL">Rise / CALL</option><option value="PUT">Fall / PUT</option></select></label>
+    <label>Duration<select id="duration"><option value="5">5 ticks</option><option value="10">10 ticks</option><option value="15">15 ticks</option><option value="1m">1 minute</option><option value="5m">5 minutes</option></select></label>
+    <label>Stake (demo currency)<input id="stake" type="number" min="0.35" step="0.01" value="1"></label>
+    <div class="checks">
+      <div><span>Daily loss stop</span><b>$10 demo units</b></div>
+      <div><span>Maximum concurrent contracts</span><b>1</b></div>
+      <div><span>Auto execution</span><b id="autoStatus">OFF</b></div>
+    </div>
+    <button id="auto" class="danger" disabled>Enable demo auto-trading</button>
+    <button id="stop" class="secondary" disabled>Emergency stop</button>
+    <p class="hint">Auto execution is locked until connected to a verified demo account and enough historical data has been collected. This prototype is not approved for real-money trading.</p>
+  </section>
+  <section class="panel">
+    <h2>Trade journal</h2><div id="journal" class="journal muted">No trades recorded.</div>
+  </section>
+  <footer>Build 0.1 · Demo-only guardrails · No real-account execution</footer>
+</main>
+<script type="module" src="/app.js"></script>
+</body></html>
