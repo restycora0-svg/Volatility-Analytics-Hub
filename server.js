@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import dotenv from "dotenv";
 import pg from "pg";
 import connectPgSimple from "connect-pg-simple";
+import WebSocket from "ws";
 
 dotenv.config();
 const app = express();
@@ -24,6 +25,7 @@ const pool = DATABASE_URL ? new Pool({
   connectionTimeoutMillis: 10000
 }) : null;
 const PgSession = connectPgSimple(session);
+const gateways = new Map();
 
 const SESSION_SECRET = process.env.SESSION_SECRET;
 
@@ -144,6 +146,8 @@ async function ensureRiskSchema() {
       settled_at TIMESTAMPTZ,
       pnl NUMERIC(18,8)
     );
+    ALTER TABLE risk_reservations ADD COLUMN IF NOT EXISTS client_order_id TEXT;
+    CREATE UNIQUE INDEX IF NOT EXISTS risk_reservations_idempotency_idx ON risk_reservations(session_id,client_order_id) WHERE client_order_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS risk_reservations_session_account_idx
       ON risk_reservations(session_id, account_id, trade_date);
     CREATE TABLE IF NOT EXISTS execution_settings (
@@ -329,6 +333,184 @@ app.get("/api/accounts", requireAuth, async (req, res) => {
   } catch {
     res.status(502).json({ error: "Deriv account service could not be reached." });
   }
+});
+
+
+// Server-owned Deriv WebSocket gateway. Browser clients never receive the OTP URL.
+let gatewayRequestId=1000;
+function gatewayRequest(gateway,payload,timeoutMs=12000){
+  return new Promise((resolve,reject)=>{
+    if(!gateway?.ws || gateway.ws.readyState!==WebSocket.OPEN) return reject(new Error("Server trading gateway is disconnected."));
+    const req_id=++gatewayRequestId;
+    const timer=setTimeout(()=>{gateway.pending.delete(req_id);reject(new Error("Deriv request timed out."));},timeoutMs);
+    gateway.pending.set(req_id,{resolve,reject,timer});
+    gateway.ws.send(JSON.stringify({...payload,req_id}));
+  });
+}
+async function fetchOwnedAccount(token,accountId){
+  const response=await fetch("https://api.derivws.com/trading/v1/options/accounts",{headers:{Authorization:"Bearer "+token}});
+  const json=await response.json();
+  if(!response.ok) throw new Error(json.errors?.[0]?.message||"Could not verify Deriv account.");
+  const raw=json.data?.accounts||json.data||[];
+  const account=(Array.isArray(raw)?raw:[]).find(x=>String(x.account_id||x.id)===String(accountId));
+  const type=String(account?.account_type||(account?.is_virtual===true?"demo":account?.is_virtual===false?"real":"unknown")).toLowerCase();
+  if(!account||!["demo","real"].includes(type)) throw new Error("Selected account ownership or type could not be verified.");
+  return {account,type};
+}
+async function settleGatewayContract(gateway,contract){
+  if(!contract || !(contract.is_sold||contract.status==="sold"||contract.is_expired)) return;
+  const pnl=Number(contract.profit);
+  if(!Number.isFinite(pnl)) return;
+  const client=await pool.connect();
+  try{
+    await client.query("BEGIN");
+    const q=await client.query("UPDATE risk_reservations SET status='settled',settled_at=NOW(),pnl=$3 WHERE session_id=$1 AND contract_id=$2 AND status='open' RETURNING account_id,trade_date",[gateway.sessionId,String(contract.contract_id),pnl]);
+    if(q.rowCount) await client.query("UPDATE risk_daily SET open_count=GREATEST(0,open_count-1),realized_pnl=realized_pnl+$4 WHERE session_id=$1 AND account_id=$2 AND trade_date=$3",[gateway.sessionId,q.rows[0].account_id,q.rows[0].trade_date,pnl]);
+    await client.query("COMMIT");
+    gateway.lastSettlements.unshift({contractId:String(contract.contract_id),pnl,status:pnl>=0?"WON":"LOST",at:Date.now()});
+    gateway.lastSettlements=gateway.lastSettlements.slice(0,30);
+  }catch(e){await client.query("ROLLBACK").catch(()=>{});console.error("Gateway settlement persistence failed:",e.message);}
+  finally{client.release();}
+}
+function attachGatewayEvents(gateway){
+  gateway.ws.on("message",raw=>{
+    let msg;try{msg=JSON.parse(raw.toString());}catch{return;}
+    if(msg.req_id && gateway.pending.has(msg.req_id)){
+      const pending=gateway.pending.get(msg.req_id);gateway.pending.delete(msg.req_id);clearTimeout(pending.timer);
+      if(msg.error) pending.reject(new Error(msg.error.message||"Deriv request failed."));
+      else pending.resolve(msg);
+    }
+    if(msg.msg_type==="proposal_open_contract"&&msg.proposal_open_contract){
+      settleGatewayContract(gateway,msg.proposal_open_contract).catch(()=>{});
+    }
+  });
+  gateway.ws.on("close",()=>{
+    gateway.connected=false;
+    for(const [id,p] of gateway.pending){clearTimeout(p.timer);p.reject(new Error("Deriv gateway disconnected."));gateway.pending.delete(id);}
+    if(gateways.get(gateway.sessionId)===gateway) gateways.delete(gateway.sessionId);
+  });
+  gateway.ws.on("error",()=>{gateway.connected=false;});
+}
+async function reconcileGatewayPortfolio(gateway,contracts){
+  const live=(contracts||[]).filter(x=>x.contract_id!==undefined);
+  const liveIds=new Set(live.map(x=>String(x.contract_id)));
+  const client=await pool.connect();
+  try{
+    await client.query("BEGIN");
+    await client.query("INSERT INTO risk_daily(session_id,account_id,trade_date) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",[gateway.sessionId,gateway.accountId,utcDate()]);
+    const existing=await client.query("SELECT id,contract_id,status,trade_date FROM risk_reservations WHERE session_id=$1 AND account_id=$2 AND status IN ('reserved','open') ORDER BY created_at",[gateway.sessionId,gateway.accountId]);
+    for(const row of existing.rows){
+      if(row.contract_id && liveIds.has(String(row.contract_id))) continue;
+      if(row.status==="reserved" && !row.contract_id){
+        await client.query("UPDATE risk_reservations SET status='released' WHERE id=$1",[row.id]);
+      }
+      // A missing open contract is not assumed settled. Keep its reservation as a fail-closed lock.
+    }
+    for(const contract of live){
+      const id=String(contract.contract_id);
+      const known=existing.rows.some(x=>String(x.contract_id||"")===id);
+      if(!known){
+        const reservationId=crypto.randomUUID();
+        const stake=Number(contract.buy_price||contract.buy_price_amount||0);
+        await client.query("INSERT INTO risk_reservations(id,session_id,account_id,trade_date,symbol,direction,stake,contract_id,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'open')",
+          [reservationId,gateway.sessionId,gateway.accountId,utcDate(),String(contract.underlying||"UNKNOWN"),"CALL",Math.max(0,stake),id]);
+      }
+    }
+    const count=await client.query("SELECT COUNT(*)::int AS n FROM risk_reservations WHERE session_id=$1 AND account_id=$2 AND status IN ('reserved','open')",[gateway.sessionId,gateway.accountId]);
+    await client.query("UPDATE risk_daily SET open_count=GREATEST(open_count,$4) WHERE session_id=$1 AND account_id=$2 AND trade_date=$3",[gateway.sessionId,gateway.accountId,utcDate(),Number(count.rows[0].n)]);
+    await client.query("COMMIT");
+    gateway.reconciled=true;
+    gateway.openContracts=live.map(x=>({contractId:String(x.contract_id),symbol:x.underlying||"",buyPrice:Number(x.buy_price||0)}));
+    for(const c of live) gatewayRequest(gateway,{proposal_open_contract:1,contract_id:Number(c.contract_id),subscribe:1}).catch(()=>{});
+  }catch(e){await client.query("ROLLBACK").catch(()=>{});throw e;}
+  finally{client.release();}
+}
+app.post("/api/gateway/connect",requireAuth,async(req,res)=>{
+  if(!pool) return res.status(503).json({error:"Persistent database is required for the execution gateway."});
+  const accountId=String(req.body?.accountId||"");
+  try{
+    const owned=await fetchOwnedAccount(req.session.derivToken,accountId);
+    if(owned.type==="real") return res.status(423).json({error:"Real-money gateway remains disabled until demo recovery and order lifecycle tests pass."});
+    const prior=gateways.get(req.sessionID);
+    if(prior?.ws?.readyState===WebSocket.OPEN && prior.accountId===accountId && prior.reconciled){
+      const bal=await gatewayRequest(prior,{balance:1});
+      return res.json({connected:true,accountType:"demo",balance:bal.balance?.balance,openContracts:prior.openContracts||[]});
+    }
+    if(prior?.ws) prior.ws.close();
+    const otpResponse=await fetch("https://api.derivws.com/trading/v1/options/accounts/"+encodeURIComponent(accountId)+"/otp",{method:"POST",headers:{Authorization:"Bearer "+req.session.derivToken}});
+    const otpJson=await otpResponse.json();
+    if(!otpResponse.ok||!otpJson.data?.url||!otpJson.data.url.includes("/ws/demo")) throw new Error(otpJson.errors?.[0]?.message||"Could not create demo gateway session.");
+    const ws=new WebSocket(otpJson.data.url);
+    const gateway={sessionId:req.sessionID,accountId,accountType:"demo",ws,pending:new Map(),connected:false,reconciled:false,openContracts:[],lastSettlements:[]};
+    gateways.set(req.sessionID,gateway);attachGatewayEvents(gateway);
+    await new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>reject(new Error("Deriv gateway connection timed out.")),12000);
+      ws.once("open",()=>{clearTimeout(timer);resolve();});
+      ws.once("error",e=>{clearTimeout(timer);reject(e);});
+    });
+    gateway.connected=true;
+    const portfolio=await gatewayRequest(gateway,{portfolio:1});
+    await reconcileGatewayPortfolio(gateway,portfolio.portfolio?.contracts||[]);
+    const balance=await gatewayRequest(gateway,{balance:1});
+    res.json({connected:true,accountType:"demo",balance:balance.balance?.balance,currency:balance.balance?.currency,openContracts:gateway.openContracts});
+  }catch(e){gateways.delete(req.sessionID);res.status(502).json({error:e.message||"Could not establish secure server gateway."});}
+});
+app.post("/api/gateway/execute",requireAuth,async(req,res)=>{
+  if(!pool) return res.status(503).json({error:"Persistent database unavailable."});
+  const gateway=gateways.get(req.sessionID);
+  if(!gateway?.connected||!gateway.reconciled||gateway.accountId!==String(req.body?.accountId||"")) return res.status(409).json({error:"Server gateway is not connected and reconciled. Reconnect the demo account."});
+  const clientOrderId=String(req.body?.clientOrderId||"");
+  const symbol=String(req.body?.symbol||"");
+  const direction=String(req.body?.direction||"").toUpperCase();
+  const duration=Number(req.body?.duration);
+  const durationUnit=String(req.body?.durationUnit||"t");
+  if(!/^[A-Za-z0-9_-]{12,80}$/.test(clientOrderId)||!symbol||!["CALL","PUT"].includes(direction)||!Number.isInteger(duration)||duration<1||duration>60||!["t","s","m"].includes(durationUnit)) return res.status(400).json({error:"Invalid order intent."});
+  const client=await pool.connect();let reservationId=null;
+  try{
+    await client.query("BEGIN");
+    await client.query("INSERT INTO risk_daily(session_id,account_id,trade_date) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",[req.sessionID,gateway.accountId,utcDate()]);
+    const cfg=await client.query("SELECT fixed_stake,max_open_trades FROM execution_settings WHERE session_id=$1 AND account_id=$2 FOR UPDATE",[req.sessionID,gateway.accountId]);
+    const setting=cfg.rows[0]||{fixed_stake:1,max_open_trades:1};
+    const stake=Number(setting.fixed_stake);
+    const daily=await client.query("SELECT realized_pnl,trade_count,open_count FROM risk_daily WHERE session_id=$1 AND account_id=$2 AND trade_date=$3 FOR UPDATE",[req.sessionID,gateway.accountId,utcDate()]);
+    const d=daily.rows[0];
+    if(Number(d.realized_pnl)<=-10) throw new Error("Daily loss limit reached.");
+    if(Number(d.trade_count)>=20) throw new Error("Daily trade limit reached.");
+    if(Number(d.open_count)>=Number(setting.max_open_trades)) throw new Error("Maximum simultaneous trades reached.");
+    const existing=await client.query("SELECT id,contract_id,status FROM risk_reservations WHERE session_id=$1 AND client_order_id=$2",[req.sessionID,clientOrderId]);
+    if(existing.rowCount) throw new Error("Duplicate order request blocked.");
+    reservationId=crypto.randomUUID();
+    await client.query("INSERT INTO risk_reservations(id,session_id,account_id,trade_date,symbol,direction,stake,status,client_order_id) VALUES($1,$2,$3,$4,$5,$6,$7,'reserved',$8)",[reservationId,req.sessionID,gateway.accountId,utcDate(),symbol,direction,stake,clientOrderId]);
+    await client.query("UPDATE risk_daily SET trade_count=trade_count+1,open_count=open_count+1 WHERE session_id=$1 AND account_id=$2 AND trade_date=$3",[req.sessionID,gateway.accountId,utcDate()]);
+    await client.query("COMMIT");
+    const proposal=await gatewayRequest(gateway,{proposal:1,amount:stake,basis:"stake",contract_type:direction,currency:String(req.body?.currency||"USD"),duration,duration_unit:durationUnit,underlying_symbol:symbol});
+    const p=proposal.proposal;
+    if(!p?.id||!(Number(p.ask_price)>0)) throw new Error("Deriv did not return a valid proposal.");
+    const buy=await gatewayRequest(gateway,{buy:p.id,price:Number(p.ask_price)});
+    const contractId=String(buy.buy?.contract_id||"");
+    if(!contractId) throw new Error("Deriv buy response did not contain a contract ID.");
+    await pool.query("UPDATE risk_reservations SET contract_id=$3,status='open' WHERE id=$1 AND session_id=$2 AND status='reserved'",[reservationId,req.sessionID,contractId]);
+    gateway.openContracts.push({contractId,symbol,buyPrice:Number(buy.buy.buy_price||p.ask_price)});
+    gatewayRequest(gateway,{proposal_open_contract:1,contract_id:Number(contractId),subscribe:1}).catch(()=>{});
+    res.json({accepted:true,contractId,stake:Number(buy.buy.buy_price||stake),payout:Number(buy.buy.payout||p.payout||0),direction,symbol});
+  }catch(e){
+    if(reservationId){
+      const c=await pool.connect();
+      try{await c.query("BEGIN");const q=await c.query("UPDATE risk_reservations SET status='released' WHERE id=$1 AND session_id=$2 AND status='reserved' RETURNING account_id,trade_date",[reservationId,req.sessionID]);if(q.rowCount)await c.query("UPDATE risk_daily SET open_count=GREATEST(0,open_count-1),trade_count=GREATEST(0,trade_count-1) WHERE session_id=$1 AND account_id=$2 AND trade_date=$3",[req.sessionID,q.rows[0].account_id,q.rows[0].trade_date]);await c.query("COMMIT");}catch{await c.query("ROLLBACK").catch(()=>{});}finally{c.release();}
+    }
+    res.status(409).json({error:e.message||"Order rejected by server gateway."});
+  }finally{client.release();}
+});
+app.get("/api/gateway/status",requireAuth,async(req,res)=>{
+  if(!pool)return res.status(503).json({error:"Persistent database unavailable."});
+  const gateway=gateways.get(req.sessionID);
+  try{
+    const accountId=String(req.query.accountId||"");
+    const q=await pool.query("SELECT realized_pnl,trade_count,open_count FROM risk_daily WHERE session_id=$1 AND account_id=$2 AND trade_date=$3",[req.sessionID,accountId,utcDate()]);
+    const row=q.rows[0]||{realized_pnl:0,trade_count:0,open_count:0};
+    const contracts=await pool.query("SELECT contract_id,symbol,direction,stake,status FROM risk_reservations WHERE session_id=$1 AND account_id=$2 AND status IN ('reserved','open') ORDER BY created_at DESC",[req.sessionID,accountId]);
+    res.json({connected:Boolean(gateway?.connected&&gateway.reconciled&&gateway.accountId===accountId),openCount:Number(row.open_count),tradeCount:Number(row.trade_count),realizedPnl:Number(row.realized_pnl),maxOpenTrades:undefined,contracts:contracts.rows,lastSettlements:gateway?.lastSettlements||[]});
+  }catch{res.status(500).json({error:"Could not load gateway status."});}
 });
 
 app.post("/api/accounts/:accountId/otp", requireAuth, async (req, res) => {
