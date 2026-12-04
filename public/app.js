@@ -166,17 +166,19 @@ async function runTickReplayForDuration(duration,entryDelay,signalValidity,featu
  const positiveFolds=folds.filter(x=>x.trades>0&&x.net>0).length;
  const qualified=ranked.filter(x=>x.trades>=30&&x.folds.length>=3&&x.lower>0.50&&x.expectancy>0&&x.conservativeCoverage>=0.5);
  const riskProfiles=[];
- for(const dailyStop of [stake*3,stake*5,stake*10]){
-  for(const maxPerHour of [3,5,10]){
+ const configuredPeriod=Math.max(15,Number(state.tradePeriodMinutes)||1440),configuredMax=Math.max(1,Number(state.maxTradesPerPeriod)||20),configuredLoss=Math.max(0.5,Number(state.dailyLossLimit)||10);
+ const dailyStops=[configuredLoss*0.5,configuredLoss,configuredLoss*2],periodCaps=[Math.max(1,Math.floor(configuredMax*0.5)),configuredMax,Math.min(100,configuredMax*2)];
+ for(const dailyStop of dailyStops){
+  for(const maxPerPeriod of [...new Set(periodCaps)]){
    const daily={};let period=[],pnl=0,peak=0,maxDD=0,taken=0,skippedDaily=0,skippedFrequency=0;
    for(const t of allTrades){
     const day=new Date(t.time*1000).toISOString().slice(0,10);
-    period=period.filter(x=>x.time>t.time-3600);
+    period=period.filter(x=>x.time>t.time-configuredPeriod*60);
     if((daily[day]||0)<=-dailyStop){skippedDaily++;continue;}
-    if(period.length>=maxPerHour){skippedFrequency++;continue;}
+    if(period.length>=maxPerPeriod){skippedFrequency++;continue;}
     daily[day]=(daily[day]||0)+t.pnl;pnl+=t.pnl;period.push(t);taken++;peak=Math.max(peak,pnl);maxDD=Math.max(maxDD,peak-pnl);
    }
-   riskProfiles.push({dailyLossLimit:+dailyStop.toFixed(2),maxTradesPerHour:maxPerHour,trades:taken,skippedDaily,skippedFrequency,net:pnl,maxDrawdown:maxDD,expectancy:taken?pnl/taken:null});
+   riskProfiles.push({dailyLossLimit:+dailyStop.toFixed(2),maxTradesPerPeriod:maxPerPeriod,tradePeriodMinutes:configuredPeriod,trades:taken,skippedDaily,skippedFrequency,net:pnl,maxDrawdown:maxDD,expectancy:taken?pnl/taken:null});
   }
  }
  riskProfiles.sort((a,b)=>b.net-a.net||a.maxDrawdown-b.maxDrawdown);
