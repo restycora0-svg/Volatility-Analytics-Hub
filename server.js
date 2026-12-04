@@ -538,9 +538,12 @@ app.get("/api/gateway/status",requireAuth,async(req,res)=>{
     const accountId=String(req.query.accountId||"");
     const q=await pool.query("SELECT realized_pnl,trade_count,open_count FROM risk_daily WHERE session_id=$1 AND account_id=$2 AND trade_date=$3",[req.sessionID,accountId,utcDate()]);
     const row=q.rows[0]||{realized_pnl:0,trade_count:0,open_count:0};
+    const cfg=await pool.query("SELECT daily_loss_limit,max_trades_per_period,trade_period_minutes,max_open_trades FROM execution_settings WHERE session_id=$1 AND account_id=$2",[req.sessionID,accountId]);
+    const setting=cfg.rows[0]||{daily_loss_limit:10,max_trades_per_period:20,trade_period_minutes:1440,max_open_trades:1};
+    const period=await pool.query("SELECT COUNT(*)::int AS n FROM risk_reservations WHERE session_id=$1 AND account_id=$2 AND created_at>=NOW()-($3::text||' minutes')::interval AND status<>'released'",[req.sessionID,accountId,Number(setting.trade_period_minutes)]);
     const contracts=await pool.query("SELECT contract_id,symbol,direction,stake,status FROM risk_reservations WHERE session_id=$1 AND account_id=$2 AND status IN ('reserved','open') ORDER BY created_at DESC",[req.sessionID,accountId]);
     const recentSettlements=await pool.query("SELECT contract_id,pnl,status,settled_at FROM risk_reservations WHERE session_id=$1 AND account_id=$2 AND status='settled' ORDER BY settled_at DESC LIMIT 30",[req.sessionID,accountId]);
-    res.json({connected:Boolean(gateway?.connected&&gateway.reconciled&&gateway.accountId===accountId),openCount:Number(row.open_count),tradeCount:Number(row.trade_count),realizedPnl:Number(row.realized_pnl),contracts:contracts.rows,recentSettlements:recentSettlements.rows});
+    res.json({connected:Boolean(gateway?.connected&&gateway.reconciled&&gateway.accountId===accountId),openCount:Number(row.open_count),tradeCount:Number(row.trade_count),realizedPnl:Number(row.realized_pnl),dailyLossLimit:Number(setting.daily_loss_limit),maxTradesPerPeriod:Number(setting.max_trades_per_period),tradePeriodMinutes:Number(setting.trade_period_minutes),periodTradeCount:Number(period.rows[0]?.n||0),maxOpenTrades:Number(setting.max_open_trades),contracts:contracts.rows,recentSettlements:recentSettlements.rows});
   }catch{res.status(500).json({error:"Could not load gateway status."});}
 });
 
