@@ -188,7 +188,7 @@ app.post("/api/execution-settings/:accountId", requireAuth, async (req,res) => {
       VALUES($1,$2,$3,$4,$5,NOW())
       ON CONFLICT(session_id,account_id) DO UPDATE SET fixed_stake=EXCLUDED.fixed_stake,max_open_trades=EXCLUDED.max_open_trades,real_money_enabled=EXCLUDED.real_money_enabled,updated_at=NOW()`,
       [req.sessionID,accountId,fixedStake,maxOpenTrades,realMoneyEnabled]);
-    res.json({saved:true,fixedStake,maxOpenTrades,realMoneyEnabled:false});
+    res.json({saved:true,fixedStake,maxOpenTrades,realMoneyEnabled});
   } catch(e) { res.status(502).json({error:e.message||"Could not save execution settings."}); }
 });
 
