@@ -60,8 +60,8 @@ function settlePaperPositions(q,t){for(const p of [...state.paperPositions]){if(
 $("paperCapture").onclick=()=>{if(!state.ws||state.ws.readyState!==WebSocket.OPEN){$("btStatus").textContent="Connect your Deriv account before starting paper quote capture.";return;}if(!state.symbol){$("btStatus").textContent="Select a Volatility Index first.";return;}state.paperCapture=!state.paperCapture;logActivity("INFO",state.paperCapture?"Paper quote capture started.":"Paper quote capture stopped.");$("paperStatus").textContent=state.paperCapture?"ON · waits for valid strategy signals":"OFF";$("paperCapture").textContent=state.paperCapture?"Stop paper quote capture":"Start paper quote capture";if(state.paperCapture)$("btStatus").textContent="Paper capture is active for "+marketName(state.symbol)+". It records quotes when a valid CALL or PUT signal appears; it does not place real orders.";};
 $("btSymbol").onchange=()=>{const chosen=$("btSymbol").value;if(chosen&&chosen!==state.symbol&&state.symbols.some(s=>(s.underlying_symbol||s.symbol)===chosen))selectSymbol(chosen);};
 $("runBacktest").onclick=async()=>{const button=$("runBacktest");if(state.backtestPending)return;if(!state.ws||state.ws.readyState!==WebSocket.OPEN){$("btStatus").textContent="Connect your Deriv account first. Historical replay uses the public market-data connection.";return;}const symbol=$("btSymbol").value||state.symbol;if(!symbol){$("btStatus").textContent="Select a Volatility Index first.";return;}const count=+$("btCount").value||10000;state.backtestRequestedCount=count;state.backtestStartEpoch=Math.floor(Date.now()/1000)-30*86400;state.backtestEndEpoch="latest";state.backtestTicks=[];state.backtestPending=true;button.disabled=true;button.textContent="Loading history…";$("btStatus").textContent="Requesting historical ticks in pages of up to 2,000 for "+marketName(symbol)+"…";logActivity("INFO","Backtest started: "+marketName(symbol)+", target "+count.toLocaleString()+" ticks, 30-day lookback, "+$("btDuration").value+"-tick duration.");$("btJournal").innerHTML="";armBacktestTimeout();try{requestBacktestPage("latest");}catch(e){clearTimeout(state.backtestTimer);state.backtestTimer=null;state.backtestPending=false;button.disabled=false;button.textContent="Run backtest";$("btStatus").textContent=e.message;}};
-function patternFeatures(ticks,i){
- const p=ticks.map(x=>x.q),scale=(i)=>{
+function patternFeatures(p,i){
+ const scale=(i)=>{
   let sum=0,n=0;for(let j=i-20;j<i;j++){sum+=Math.abs(p[j]-p[j-1]);n++;}
   return n?sum/n:0;
  };
@@ -94,9 +94,10 @@ async function runTickReplay(){
  const ratios={CALL:median(byDir.CALL),PUT:median(byDir.PUT)};
  const candles=[];let current=null;
  for(const tick of ticks){const minute=Math.floor(tick.t/60)*60;if(!current||current.epoch!==minute){current={epoch:minute,open:tick.q,high:tick.q,low:tick.q,close:tick.q};candles.push(current);}else{current.high=Math.max(current.high,tick.q);current.low=Math.min(current.low,tick.q);current.close=tick.q;}}
+ const prices=ticks.map(x=>x.q);
  const split=Math.floor(ticks.length*0.7),groups=new Map(),observations=[];
  for(let i=21;i<ticks.length-duration-1;i++){
-  const key=patternFeatures(ticks,i),delta=ticks[i+duration].q-ticks[i].q;
+  const key=patternFeatures(prices,i),delta=prices[i+duration]-prices[i];
   if(!Number.isFinite(delta)||delta===0)continue;
   const direction=delta>0?"CALL":"PUT";
   const row={i,key,direction};observations.push(row);
