@@ -45,6 +45,7 @@
 </div>
 <div id="btStatus" class="muted">Connect an account, select a market and run a historical tick replay.</div><div id="btJournal" class="journal"></div>
 </section>
+<section class="panel"><h2>Discovered pattern research</h2><p class="hint">Each model is isolated by exact Volatility Index symbol and contract duration. The engine learns from the first 70% of the tick sequence and reports results only on the later unseen 30%. It does not reuse manually prescribed EMA or liquidity entry rules.</p><div class="checks"><div><span>Pattern model scope</span><b>Index + expiry specific</b></div><div><span>Learning method</span><b>Tick-sequence pattern discovery</b></div><div><span>Validation</span><b>Chronological unseen data</b></div></div><p class="hint">Patterns are candidates, not trading instructions. Insufficient evidence means no model is approved.</p></section>
 <section class="panel"><h2>Quote calibration & paper trading</h2>
 <p class="hint">Capture live proposal quotes without buying contracts. These snapshots provide a real payout/stake ratio for later estimated replay. Paper trades settle against subsequent live ticks and are saved on this device.</p>
 <button id="paperCapture" class="secondary">Start paper quote capture</button><div class="checks"><div><span>Quote snapshots stored</span><b id="quoteCount">0</b></div><div><span>Paper trades completed</span><b id="paperCount">0</b></div><div><span>Paper trading</span><b id="paperStatus">OFF</b></div></div>
