@@ -3,6 +3,8 @@ import session from "express-session";
 import helmet from "helmet";
 import crypto from "node:crypto";
 import dotenv from "dotenv";
+import pg from "pg";
+import connectPgSimple from "connect-pg-simple";
 
 dotenv.config();
 const app = express();
@@ -12,6 +14,16 @@ const PORT = Number(process.env.PORT || 3000);
 const BASE_URL = process.env.BASE_URL;
 const CLIENT_ID = process.env.DERIV_CLIENT_ID;
 const REDIRECT_URI = BASE_URL ? `${BASE_URL}/auth/callback` : null;
+const DATABASE_URL = process.env.DATABASE_URL || null;
+const { Pool } = pg;
+const pool = DATABASE_URL ? new Pool({
+  connectionString: DATABASE_URL,
+  ssl: process.env.NODE_ENV === "production" ? { rejectUnauthorized: false } : undefined,
+  max: 5,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 10000
+}) : null;
+const PgSession = connectPgSimple(session);
 
 const SESSION_SECRET = process.env.SESSION_SECRET;
 
@@ -29,6 +41,7 @@ app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json());
 app.use(session({
   name: "deriv_hybrid.sid",
+  store: pool ? new PgSession({ pool, tableName: "user_sessions", createTableIfMissing: true, pruneSessionInterval: 15 * 60 }) : undefined,
   secret: SESSION_SECRET,
   resave: false,
   saveUninitialized: false,
@@ -39,7 +52,12 @@ app.use(express.static("public"));
 const b64url = (buf) => Buffer.from(buf).toString("base64").replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
 const sha256 = (s) => crypto.createHash("sha256").update(s).digest();
 
-app.get("/api/config", (_req, res) => res.json({ configured: Boolean(BASE_URL && CLIENT_ID), redirectUri: REDIRECT_URI }));
+app.get("/api/config", (_req, res) => res.json({
+  configured: Boolean(BASE_URL && CLIENT_ID),
+  redirectUri: REDIRECT_URI,
+  persistentSessions: Boolean(pool),
+  realTradingEnabled: Boolean(pool)
+}));
 
 app.get("/auth/login", (req, res) => {
   if (!CLIENT_ID || !REDIRECT_URI) return res.status(503).send("OAuth is not configured. Set DERIV_CLIENT_ID and BASE_URL.");
@@ -126,6 +144,7 @@ app.post("/api/accounts/:accountId/otp", requireAuth, async (req, res) => {
   const confirmReal = req.body?.confirmReal === true;
   if (!accountId || !["demo", "real"].includes(requestedType)) return res.status(400).json({ error: "A valid account ID and account type are required." });
   if (requestedType === "real" && !confirmReal) return res.status(403).json({ error: "Real-account connection requires explicit confirmation." });
+  if (requestedType === "real" && !pool) return res.status(503).json({ error: "Real-account execution is disabled until persistent database storage is configured." });
   try {
     const list = await fetch("https://api.derivws.com/trading/v1/options/accounts", { headers: { Authorization: `Bearer ${req.session.derivToken}` } });
     const lj = await list.json();
@@ -147,4 +166,9 @@ app.post("/api/accounts/:accountId/otp", requireAuth, async (req, res) => {
 
 app.post("/auth/logout", (req, res) => req.session.destroy(() => res.json({ ok: true })));
 app.get("*", (_req, res) => res.sendFile(process.cwd() + "/public/index.html"));
-app.listen(PORT, () => console.log(`Deriv Hybrid running on port ${PORT}`));
+app.listen(PORT, () => console.log(`Deriv Hybrid running on port ${PORT}; persistent sessions: ${Boolean(pool)}`));
+
+process.on("SIGTERM", async () => {
+  if (pool) await pool.end().catch(() => {});
+  process.exit(0);
+});
