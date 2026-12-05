@@ -15,7 +15,7 @@
 <button id="useAccount" class="secondary" disabled>Connect selected account</button>
 </section>
 <nav class="tabs" aria-label="Workspace tabs">
-<button class="tab active" data-tab="analysis">Analysis</button><button class="tab" data-tab="backtest">Backtest</button><button class="tab" data-tab="execution">Execution</button>
+<button class="tab active" data-tab="analysis">Overview</button><button class="tab" data-tab="backtest">Learning</button><button class="tab" data-tab="execution">Trading</button>
 </nav>
 <section class="tabPanel" id="tab-analysis">
 <div class="stats"><div class="tile"><small>Live balance</small><strong id="balance">—</strong></div><div class="tile"><small>Today's P/L</small><strong id="pnl">—</strong></div><div class="tile"><small>Signals</small><strong id="signals">0</strong></div><div class="tile"><small>Open contracts</small><strong id="open">0</strong></div></div>
@@ -31,7 +31,7 @@
 </section>
 <section class="tabPanel hidden" id="tab-backtest">
 <section class="panel">
-<div class="row between"><h2>Historical contract replay</h2><button id="runBacktest" class="compact">Run backtest</button></div>
+<div class="row between"><h2>Learn from market history</h2><button id="runBacktest" class="compact">Train & validate</button></div>
 <p class="hint">Tick-by-tick replay estimates contract settlement from historical entry and expiry ticks. Payout is modelled from real Deriv proposal quotes captured by this app. It is not an exact historical payout unless a quote snapshot exists for that historical entry time.</p>
 <label>Market<select id="btSymbol"><option>Connect an account to load markets</option></select></label>
 <label>Contract duration<select id="btDuration"><option value="5">5 ticks</option><option value="10">10 ticks</option><option value="15">15 ticks</option></select></label>
@@ -53,7 +53,7 @@
 </section>
 </section>
 <section class="tabPanel hidden" id="tab-execution">
-<section class="panel"><h2>Execution console</h2>
+<section class="panel"><h2>Trading controls</h2>
 <div class="checks"><div><span>Selected account</span><b id="execAccount">None</b></div><div><span>Account mode</span><b id="execMode">Disconnected</b></div><div><span>Auto execution</span><b id="autoStatus">OFF</b></div><div><span>Connection health</span><b id="wsHealth">Offline</b></div></div>
 <label>Contract type<select id="contract"><option value="CALL">Rise / CALL</option><option value="PUT">Fall / PUT</option></select></label>
 <label>Duration<select id="duration"><option value="5">5 ticks</option><option value="10">10 ticks</option><option value="15">15 ticks</option><option value="1m">1 minute</option><option value="5m">5 minutes</option></select></label>
@@ -61,8 +61,8 @@
 <label>Maximum simultaneous open trades<select id="maxConcurrent"><option value="1">1 trade</option><option value="2">2 trades</option><option value="3">3 trades</option><option value="4">4 trades</option><option value="5">5 trades</option></select></label>
 <div class="checks"><div><span>Real-money permission</span><b><label class="inline-toggle"><input id="realMoneyToggle" type="checkbox" disabled> Explicit permission for actual real-money orders</label></b></div></div>
 <button id="saveExecutionSettings" class="secondary">Save execution settings</button>
-<label>Daily loss limit (account currency)<input id="dailyLossLimit" type="number" min="0.5" max="1000" step="0.5" value="10"></label><label>Maximum trades per period<input id="maxTradesPerPeriod" type="number" min="1" max="100" step="1" value="20"></label><label>Trade-count period<select id="tradePeriodMinutes"><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">1 hour</option><option value="240">4 hours</option><option value="1440" selected>24 hours</option></select></label><div class="checks"><div><span>Daily loss stop</span><b id="lossStop">10 account units</b></div><div><span>Trades in current period</span><b id="periodCount">0 / 20</b></div><div><span>Maximum concurrent contracts</span><b id="maxConcurrentLabel">1</b></div><div><span>Execution mode</span><b id="executionMode">OFF</b></div></div>
-<button id="auto" disabled>Enable auto-execution</button><button id="stop" class="danger" disabled>EMERGENCY STOP</button>
+<details class="advanced"><summary>Advanced risk limits</summary><label>Daily loss limit (account currency)<input id="dailyLossLimit" type="number" min="0.5" max="1000" step="0.5" value="10"></label><label>Maximum trades per period<input id="maxTradesPerPeriod" type="number" min="1" max="100" step="1" value="20"></label><label>Trade-count period<select id="tradePeriodMinutes"><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">1 hour</option><option value="240">4 hours</option><option value="1440" selected>24 hours</option></select></label></details><div class="checks"><div><span>Daily loss stop</span><b id="lossStop">10 account units</b></div><div><span>Trades in current period</span><b id="periodCount">0 / 20</b></div><div><span>Maximum concurrent contracts</span><b id="maxConcurrentLabel">1</b></div><div><span>Execution mode</span><b id="executionMode">OFF</b></div></div>
+<button id="auto" disabled>Start automatic trading</button><button id="stop" class="danger" disabled>EMERGENCY STOP</button>
 <p class="hint">When armed, eligible walk-forward-qualified model signals submit actual Deriv orders through the authenticated server gateway. Demo accounts use virtual funds. Real accounts require the real-money permission switch to be enabled and saved. The server enforces fixed stake, daily loss, rolling trade-frequency and simultaneous-contract limits. Emergency stop blocks new orders but does not automatically close existing contracts.</p></section>
 <section class="panel"><h2>Live execution journal</h2><div id="journal" class="journal muted">No trades recorded.</div></section>
 </section>
