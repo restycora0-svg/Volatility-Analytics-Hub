@@ -185,7 +185,7 @@ async function runTickReplayForDuration(duration,entryDelay,signalValidity,featu
  const pf=grossLoss?grossWin/grossLoss:(grossWin?Infinity:0),expectancy=calibratedTrades?net/calibratedTrades:null;
  const positiveFolds=folds.filter(x=>x.trades>0&&x.winRate>0.5).length;
  const qualified=ranked.filter(x=>x.trades>=30&&x.folds.length>=3&&x.lower>0.50);
- const settledPaper=paperOutcomes.filter(x=>x.symbol===symbol&&Number(x.duration)===duration&&["WON","LOST"].includes(x.status)&&Number.isFinite(Number(x.net)));
+ const settledPaper=paperOutcomes.filter(x=>x.source==="model-signal-linked"&&x.symbol===symbol&&Number(x.duration)===duration&&["WON","LOST"].includes(x.status)&&Number.isFinite(Number(x.net)));
  const paperTrades=settledPaper.length,paperWins=settledPaper.filter(x=>x.status==="WON").length,paperNet=settledPaper.reduce((a,x)=>a+Number(x.net),0),paperGrossWin=settledPaper.reduce((a,x)=>a+Math.max(0,Number(x.net)),0),paperGrossLoss=settledPaper.reduce((a,x)=>a+Math.max(0,-Number(x.net)),0),paperPF=paperGrossLoss?paperGrossWin/paperGrossLoss:(paperGrossWin?Infinity:0),paperExpectancy=paperTrades?paperNet/paperTrades:null;
  let paperEquity=0,paperPeak=0,paperDD=0;for(const x of [...settledPaper].sort((a,b)=>Number(a.closedAt||0)-Number(b.closedAt||0))){paperEquity+=Number(x.net);paperPeak=Math.max(paperPeak,paperEquity);paperDD=Math.max(paperDD,paperPeak-paperEquity);}
  const paperEvidenceReady=paperTrades>=100&&paperNet>0&&paperPF>1&&paperExpectancy>0;
@@ -246,7 +246,7 @@ async function recordSignalPaperQuote(p){
  const signal=state.researchPending;state.researchPending=null;
  const ask=Number(p.ask_price),payout=Number(p.payout);
  if(!signal||!(ask>0&&payout>ask)){logActivity("WARNING","Signal-linked paper signal skipped: Deriv did not return a valid payout quote.");return;}
- const row={source:"model-signal-linked",signalId:signal.signalId,symbol:signal.symbol,direction:signal.direction,duration:signal.duration,pattern:signal.pattern,featureLevel:signal.featureLevel,modelRunId:signal.modelRunId,modelTrainedAt:signal.modelTrainedAt,status:"OPEN",stake:ask,payout,currency:signal.currency,entry:signal.signalSpot,signalSpot:signal.signalSpot,openedAt:signal.signalEpoch,quoteCapturedAt:Math.floor(Date.now()/1000),remaining:signal.duration};
+ const row={source:"model-signal-linked",signalId:signal.signalId,symbol:signal.symbol,direction:signal.direction,duration:signal.duration,pattern:signal.pattern,featureLevel:signal.featureLevel,modelRunId:signal.modelRunId,modelTrainedAt:signal.modelTrainedAt,status:"OPEN",stake:ask,payout,currency:signal.currency,entry:state.ticks.at(-1)?.q??signal.signalSpot,signalSpot:signal.signalSpot,signalEpoch:signal.signalEpoch,openedAt:state.ticks.at(-1)?.t??signal.signalEpoch,quoteCapturedAt:Math.floor(Date.now()/1000),remaining:signal.duration};
  state.researchPositions.push(row);
  logActivity("SUCCESS","Signal-linked paper contract opened: "+signal.direction+" · "+signal.duration+" ticks · stake "+fmt(ask)+" · payout "+fmt(payout)+".");
 }
