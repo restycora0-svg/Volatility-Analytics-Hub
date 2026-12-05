@@ -227,9 +227,9 @@ async function evaluateLiveResearchSignal(){
  try{
   const models=await dbAll("models");
   for(const duration of [5,10,15]){
-   const model=models.filter(m=>m.symbol===state.symbol&&m.duration===duration&&m.entryDelay===0&&m.method==="walk-forward-hierarchical-backoff-v5-split-evidence"&&Array.isArray(m.livePatterns)&&m.livePatterns.length).sort((a,b)=>String(b.trainedAt).localeCompare(String(a.trainedAt)))[0];
+   const model=models.filter(m=>m.symbol===state.symbol&&m.duration===duration&&m.entryDelay===0&&m.method==="walk-forward-hierarchical-backoff-v5-split-evidence"&&Array.isArray(m.livePatterns)&&m.livePatterns.length&&Array.isArray(m.qualifiedPatterns)&&m.qualifiedPatterns.length).sort((a,b)=>String(b.trainedAt).localeCompare(String(a.trainedAt)))[0];
    if(!model)continue;
-   const match=model.livePatterns.filter(p=>features.split("|").slice(0,p.featureLevel).join("|")===p.key).sort((a,b)=>b.featureLevel-a.featureLevel||b.train-a.train)[0];
+   const match=model.livePatterns.filter(p=>features.split("|").slice(0,p.featureLevel).join("|")===p.key&&model.qualifiedPatterns.some(q=>q.key===p.key&&q.direction===p.direction)).sort((a,b)=>b.featureLevel-a.featureLevel||b.train-a.train)[0];
    if(!match)continue;
    const signalKey=[model.runId,duration,match.key,match.direction,now.t].join("|");
    if(state.researchLastSignal[duration]===signalKey)continue;
