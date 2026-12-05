@@ -451,7 +451,7 @@ app.post("/api/gateway/connect",requireAuth,async(req,res)=>{
     const prior=gateways.get(req.sessionID);
     if(prior?.ws?.readyState===WebSocket.OPEN && prior.accountId===accountId && prior.reconciled){
       const bal=await gatewayRequest(prior,{balance:1});
-      return res.json({connected:true,accountType:"demo",balance:bal.balance?.balance,openContracts:prior.openContracts||[]});
+      return res.json({connected:true,accountType:prior.accountType,balance:bal.balance?.balance,openContracts:prior.openContracts||[]});
     }
     if(prior?.ws) prior.ws.close();
     const otpResponse=await fetch("https://api.derivws.com/trading/v1/options/accounts/"+encodeURIComponent(accountId)+"/otp",{method:"POST",headers:{Authorization:"Bearer "+req.session.derivToken}});
@@ -514,7 +514,13 @@ app.post("/api/gateway/execute",requireAuth,async(req,res)=>{
     await client.query("COMMIT");
     const proposal=await gatewayRequest(gateway,{proposal:1,amount:stake,basis:"stake",contract_type:direction,currency:String(gateway.currency||"USD"),duration,duration_unit:durationUnit,underlying_symbol:symbol});
     const p=proposal.proposal;
-    if(!p?.id||!(Number(p.ask_price)>0)) throw new Error("Deriv did not return a valid proposal.");
+    if(!p?.id||!(Number(p.ask_price)>0)||!(Number(p.payout)>Number(p.ask_price))) throw new Error("Deriv did not return a valid stake and payout proposal.");
+    if(gateway.accountType==="demo"){
+      const probability=Number(req.body?.minimumWinProbability);
+      if(!Number.isFinite(probability)||probability<0.40||probability>0.99) throw new Error("Demo signal has no valid walk-forward confidence estimate.");
+      const conservativeExpectedValue=probability*Number(p.payout)-Number(p.ask_price);
+      if(!(conservativeExpectedValue>0)) throw new Error("Live Deriv payout does not cover the signal confidence estimate. Trade skipped.");
+    }
     if(!gateway.autoEnabled) throw new Error("Emergency stop received before purchase. Order cancelled.");
     buyAttempted=true;
     const buy=await gatewayRequest(gateway,{buy:p.id,price:Number(p.ask_price)});
