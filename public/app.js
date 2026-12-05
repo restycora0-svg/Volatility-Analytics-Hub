@@ -245,9 +245,9 @@ async function runTickReplayForDuration(duration,entryDelay,signalValidity,featu
  return {duration,entryDelay,signalValidity,trades,wins,winRate:trades?wins/trades:0,calibratedTrades,net,expectancy,profitFactor:pf,paperTrades,paperWins,paperNet,paperWinRate:paperTrades?paperWins/paperTrades:0,paperExpectancy,paperProfitFactor:paperPF,paperDrawdown:paperDD,qualified:qualified.length,promoted,skip,riskProfiles,record:modelRecord};
 }
 async function evaluateLiveResearchSignal(){
- if(!state.account||!state.ws||state.ws.readyState!==WebSocket.OPEN||!state.symbol||state.researchEvalBusy||state.researchPending||state.accountType!=="demo")return;
+ if(!state.auto||state.stopped||!state.account||!state.gatewayConnected||!state.ws||state.ws.readyState!==WebSocket.OPEN||!state.symbol||state.researchEvalBusy||state.accountType!=="demo"&&state.accountType!=="real")return;
  if(state.ticks.length<25)return;
- const now=state.ticks.at(-1),prices=state.ticks.map(x=>x.q),features=patternFeatures(prices,prices.length-1);
+ const prices=state.ticks.map(x=>x.q),features=patternFeatures(prices,prices.length-1);
  if(!features)return;
  state.researchEvalBusy=true;
  try{
@@ -257,34 +257,23 @@ async function evaluateLiveResearchSignal(){
    if(!model)continue;
    const match=model.livePatterns.filter(p=>features.split("|").slice(0,p.featureLevel).join("|")===p.key&&model.qualifiedPatterns.some(q=>q.key===p.key&&q.direction===p.direction)).sort((a,b)=>b.featureLevel-a.featureLevel||b.train-a.train)[0];
    if(!match)continue;
-   const signalKey=[model.runId,duration,match.key,match.direction,now.t].join("|");
+   const signalKey=[model.runId,duration,match.key,match.direction].join("|");
    if(state.researchLastSignal[duration]===signalKey)continue;
-   if(state.researchPositions.some(p=>p.symbol===state.symbol&&p.duration===duration&&p.status==="OPEN"))continue;
    state.researchLastSignal[duration]=signalKey;
-   state.researchPending={signalId:crypto.randomUUID(),symbol:state.symbol,duration,direction:match.direction,pattern:match.key,featureLevel:match.featureLevel,modelRunId:model.runId,modelTrainedAt:model.trainedAt,signalEpoch:now.t,signalSpot:now.q,stake:+$("btStake").value||1,currency:state.account.currency||"USD"};
-   logActivity("INFO","Learned live paper signal: "+marketName(state.symbol)+" · "+match.direction+" · "+duration+" ticks · "+match.key+" · training n="+match.train+". Requesting exact Deriv quote.");
-   send({proposal:1,amount:state.researchPending.stake,basis:"stake",contract_type:match.direction,currency:state.researchPending.currency,duration,duration_unit:"t",underlying_symbol:state.symbol,req_id:32});
+   logActivity("INFO","Validated model signal: "+marketName(state.symbol)+" · "+match.direction+" · "+duration+" ticks · "+match.key+" · training n="+match.train+". Sending actual Deriv order request.");
+   const order=await api("/api/gateway/execute",{method:"POST",body:JSON.stringify({accountId:state.account.accountId,clientOrderId:crypto.randomUUID(),symbol:state.symbol,direction:match.direction,duration,durationUnit:"t"})});
+   state.openContracts++;$("open").textContent=String(state.openContracts);
+   state.journal.unshift({id:order.contractId,side:match.direction,stake:order.stake,status:"OPEN",time:new Date().toLocaleTimeString(),symbol:state.symbol,duration});
+   $("signals").textContent=String((Number($("signals").textContent)||0)+1);
+   renderJournal();
+   logActivity("SUCCESS","REAL DERIV ORDER ACCEPTED · contract "+order.contractId+" · "+match.direction+" · "+marketName(state.symbol)+" · "+duration+" ticks · stake "+fmt(order.stake)+" · quoted payout "+fmt(order.payout)+".");
+   await syncGatewayStatus();
    break;
   }
+ }catch(e){
+  logActivity("ERROR","Actual order was not confirmed: "+(e.message||e));
+  if(/daily loss limit|permission is OFF|gateway disconnected|reconciled/i.test(e.message||""))emergencyStop("EXECUTION SAFETY STOP · "+e.message);
  }finally{state.researchEvalBusy=false;}
-}
-async function recordSignalPaperQuote(p){
- const signal=state.researchPending;state.researchPending=null;
- const ask=Number(p.ask_price),payout=Number(p.payout);
- if(!signal||!(ask>0&&payout>ask)){logActivity("WARNING","Signal-linked paper signal skipped: Deriv did not return a valid payout quote.");return;}
- const row={source:"model-signal-linked",signalId:signal.signalId,symbol:signal.symbol,direction:signal.direction,duration:signal.duration,pattern:signal.pattern,featureLevel:signal.featureLevel,modelRunId:signal.modelRunId,modelTrainedAt:signal.modelTrainedAt,status:"OPEN",stake:ask,payout,currency:signal.currency,entry:state.ticks.at(-1)?.q??signal.signalSpot,signalSpot:signal.signalSpot,signalEpoch:signal.signalEpoch,openedAt:state.ticks.at(-1)?.t??signal.signalEpoch,quoteCapturedAt:Math.floor(Date.now()/1000),remaining:signal.duration};
- state.researchPositions.push(row);
- logActivity("SUCCESS","Signal-linked paper contract opened: "+signal.direction+" · "+signal.duration+" ticks · stake "+fmt(ask)+" · payout "+fmt(payout)+".");
-}
-function settleSignalPaperPositions(q,t){
- for(const p of [...state.researchPositions]){
-  if(p.status!=="OPEN"||p.symbol!==state.symbol)continue;
-  p.remaining--;if(p.remaining>0)continue;
-  const won=p.direction==="CALL"?q>p.entry:q<p.entry,net=won?p.payout-p.stake:-p.stake;
-  const row={...p,status:won?"WON":"LOST",net,exit:q,closedAt:t,settledAt:new Date().toISOString()};
-  dbAdd("paper",row).then(refreshResearchCounts).then(()=>logActivity("SUCCESS","Model signal "+row.status+": "+marketName(row.symbol)+" · "+row.direction+" · "+row.duration+" ticks · "+row.pattern+" · net "+fmt(net)+" "+row.currency+".")).catch(showError);
-  state.researchPositions=state.researchPositions.filter(x=>x!==p);
- }
 }
 async function runTickReplay(){
  const ticks=state.backtestTicks;if(ticks.length<500)throw Error("At least 500 ticks are required.");
