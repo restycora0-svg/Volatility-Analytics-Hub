@@ -447,7 +447,7 @@ app.post("/api/gateway/connect",requireAuth,async(req,res)=>{
   const accountId=String(req.body?.accountId||"");
   try{
     const owned=await fetchOwnedAccount(req.session.derivToken,accountId);
-    if(owned.type==="real") return res.status(423).json({error:"Real-money gateway remains disabled until demo recovery and order lifecycle tests pass."});
+    if(owned.type==="real"){const permission=await pool.query("SELECT real_money_enabled FROM execution_settings WHERE session_id=$1 AND account_id=$2",[req.sessionID,accountId]);if(!permission.rows[0]?.real_money_enabled)return res.status(423).json({error:"Real-money permission is OFF. Enable and save the explicit real-money switch before connecting this account."});}
     const prior=gateways.get(req.sessionID);
     if(prior?.ws?.readyState===WebSocket.OPEN && prior.accountId===accountId && prior.reconciled){
       const bal=await gatewayRequest(prior,{balance:1});
@@ -456,9 +456,9 @@ app.post("/api/gateway/connect",requireAuth,async(req,res)=>{
     if(prior?.ws) prior.ws.close();
     const otpResponse=await fetch("https://api.derivws.com/trading/v1/options/accounts/"+encodeURIComponent(accountId)+"/otp",{method:"POST",headers:{Authorization:"Bearer "+req.session.derivToken}});
     const otpJson=await otpResponse.json();
-    if(!otpResponse.ok||!otpJson.data?.url||!otpJson.data.url.includes("/ws/demo")) throw new Error(otpJson.errors?.[0]?.message||"Could not create demo gateway session.");
+    if(!otpResponse.ok||!otpJson.data?.url||!otpJson.data.url.includes("/ws/"+owned.type)) throw new Error(otpJson.errors?.[0]?.message||"Could not create the selected account gateway session.");
     const ws=new WebSocket(otpJson.data.url);
-    const gateway={sessionId:req.sessionID,accountId,accountType:"demo",currency:owned.account.currency||"USD",ws,pending:new Map(),connected:false,reconciled:false,autoEnabled:false,openContracts:[],lastSettlements:[]};
+    const gateway={sessionId:req.sessionID,accountId,accountType:owned.type,currency:owned.account.currency||"USD",ws,pending:new Map(),connected:false,reconciled:false,autoEnabled:false,openContracts:[],lastSettlements:[]};
     gateways.set(req.sessionID,gateway);attachGatewayEvents(gateway);
     await new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>reject(new Error("Deriv gateway connection timed out.")),12000);
@@ -469,7 +469,7 @@ app.post("/api/gateway/connect",requireAuth,async(req,res)=>{
     const portfolio=await gatewayRequest(gateway,{portfolio:1});
     await reconcileGatewayPortfolio(gateway,portfolio.portfolio?.contracts||[]);
     const balance=await gatewayRequest(gateway,{balance:1});
-    res.json({connected:true,accountType:"demo",balance:balance.balance?.balance,currency:balance.balance?.currency,openContracts:gateway.openContracts});
+    res.json({connected:true,accountType:owned.type,balance:balance.balance?.balance,currency:balance.balance?.currency,openContracts:gateway.openContracts});
   }catch(e){gateways.delete(req.sessionID);res.status(502).json({error:e.message||"Could not establish secure server gateway."});}
 });
 app.post("/api/gateway/auto",requireAuth,async(req,res)=>{
@@ -477,9 +477,9 @@ app.post("/api/gateway/auto",requireAuth,async(req,res)=>{
   const accountId=String(req.body?.accountId||"");
   const enabled=req.body?.enabled===true;
   if(!gateway?.connected||!gateway.reconciled||gateway.accountId!==accountId) return res.status(409).json({error:"Reconciled server gateway is required."});
-  if(enabled) return res.status(423).json({error:"Automatic orders are locked while the newly learned research configurations are being validated. Research results do not yet control the live execution gateway."});
+  if(enabled){const permission=await pool.query("SELECT real_money_enabled FROM execution_settings WHERE session_id=$1 AND account_id=$2",[req.sessionID,accountId]);if(gateway.accountType==="real"&&!permission.rows[0]?.real_money_enabled)return res.status(423).json({error:"Real-money permission is OFF. Enable and save it before arming execution."});gateway.autoEnabled=true;return res.json({enabled:true,accountType:gateway.accountType});}
   gateway.autoEnabled=false;
-  res.json({enabled:false,locked:true});
+  res.json({enabled:false,locked:false});
 });
 app.post("/api/gateway/execute",requireAuth,async(req,res)=>{
   if(!pool) return res.status(503).json({error:"Persistent database unavailable."});
@@ -495,8 +495,9 @@ app.post("/api/gateway/execute",requireAuth,async(req,res)=>{
   try{
     await client.query("BEGIN");
     await client.query("INSERT INTO risk_daily(session_id,account_id,trade_date) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",[req.sessionID,gateway.accountId,utcDate()]);
-    const cfg=await client.query("SELECT fixed_stake,max_open_trades,daily_loss_limit,max_trades_per_period,trade_period_minutes FROM execution_settings WHERE session_id=$1 AND account_id=$2 FOR UPDATE",[req.sessionID,gateway.accountId]);
-    const setting=cfg.rows[0]||{fixed_stake:1,max_open_trades:1,daily_loss_limit:10,max_trades_per_period:20,trade_period_minutes:1440};
+    const cfg=await client.query("SELECT fixed_stake,max_open_trades,real_money_enabled,daily_loss_limit,max_trades_per_period,trade_period_minutes FROM execution_settings WHERE session_id=$1 AND account_id=$2 FOR UPDATE",[req.sessionID,gateway.accountId]);
+    const setting=cfg.rows[0]||{fixed_stake:1,max_open_trades:1,real_money_enabled:false,daily_loss_limit:10,max_trades_per_period:20,trade_period_minutes:1440};
+    if(gateway.accountType==="real"&&!setting.real_money_enabled) throw new Error("Real-money permission is OFF. New order blocked.");
     if(!gateway.autoEnabled) throw new Error("Server auto-execution is OFF. Enable it from the execution console first.");
     const stake=Number(setting.fixed_stake);
     const daily=await client.query("SELECT realized_pnl,trade_count,open_count FROM risk_daily WHERE session_id=$1 AND account_id=$2 AND trade_date=$3 FOR UPDATE",[req.sessionID,gateway.accountId,utcDate()]);
